@@ -72,13 +72,9 @@ pub fn profile_link(r: &Record) -> Option<Link> {
     let by_id = |url: String| link(url, LinkConfidence::StableId);
 
     match network {
-        Network::Discord if r.is_group => {
-            if id.is_empty() {
-                None
-            } else {
-                by_id(format!("https://discord.com/channels/{id}"))
-            }
-        }
+        Network::Discord if r.is_group => numeric
+            .then(|| by_id(format!("https://discord.com/channels/{id}")))
+            .flatten(),
         Network::Reddit if r.is_group => by_handle("https://reddit.com/r/"),
         Network::X => {
             if numeric {
@@ -250,6 +246,12 @@ mod tests {
         let l = profile_link(&r).unwrap();
         assert_eq!(l.url, "https://discord.com/channels/98765");
         assert_eq!(l.confidence, LinkConfidence::StableId);
+    }
+    #[test]
+    fn discord_group_non_numeric_id_has_no_link() {
+        let mut r = net(Network::Discord, "my-server", None);
+        r.is_group = true;
+        assert!(profile_link(&r).is_none());
     }
     #[test]
     fn subreddit_links_to_r() {
