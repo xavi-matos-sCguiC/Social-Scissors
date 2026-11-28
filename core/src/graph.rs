@@ -80,8 +80,8 @@ impl Graph {
     /// Split a node into one node per record. The first record keeps the
     /// original node id and its answer; the others get fresh ids. Each soft
     /// link is kept intact (still referencing all its records) on the
-    /// resulting node holding the link's first record still in the graph;
-    /// if none remain, it stays on the original-id node.
+    /// resulting node holding the link's first record still in the node being
+    /// split; if none remain, it stays on the original-id node.
     pub fn split(&mut self, node: &NodeId) -> Vec<NodeId> {
         let Some(n) = self.nodes.remove(node) else {
             return vec![];
@@ -94,7 +94,9 @@ impl Graph {
                 .iter()
                 .find_map(|lr| n.records.iter().position(|r| r == lr))
                 .unwrap_or(0);
-            links[idx].push(l);
+            if let Some(slot) = links.get_mut(idx) {
+                slot.push(l);
+            }
         }
         for (i, r) in n.records.into_iter().enumerate() {
             let (nid, answer) = if i == 0 {
@@ -127,6 +129,13 @@ impl Graph {
     /// is also pruned from soft links, and links left with under two records are dropped.
     pub fn remove_record(&mut self, r: &RecordId) {
         self.records.remove(r);
+        // Links may live on a node other than the record's own (after split).
+        for n in self.nodes.values_mut() {
+            for l in &mut n.soft_links {
+                l.records.retain(|x| x != r);
+            }
+            n.soft_links.retain(|l| l.records.len() >= 2);
+        }
         let Some(nid) = self.record_node.remove(r) else {
             return;
         };
@@ -136,12 +145,7 @@ impl Graph {
         n.records.retain(|x| x != r);
         if n.records.is_empty() {
             self.nodes.remove(&nid);
-            return;
         }
-        for l in &mut n.soft_links {
-            l.records.retain(|x| x != r);
-        }
-        n.soft_links.retain(|l| l.records.len() >= 2);
     }
 
     pub fn record(&self, r: &RecordId) -> Option<&Record> {
@@ -275,5 +279,25 @@ mod tests {
                 RecordId("c".into())
             ]
         );
+    }
+    #[test]
+    fn remove_record_prunes_links_on_other_nodes() {
+        let mut g = Graph::default();
+        let a = g.insert_record(rec("a"));
+        let b = g.insert_record(rec("b"));
+        let m = g.merge(&[a, b]);
+        g.add_soft_link(
+            &m,
+            vec![RecordId("a".into()), RecordId("b".into())],
+            Timestamp(100),
+        );
+        let parts = g.split(&m);
+        g.remove_record(&RecordId("b".into()));
+        let b_id = RecordId("b".into());
+        for p in &parts {
+            if let Some(n) = g.node(p) {
+                assert!(n.soft_links.iter().all(|l| !l.records.contains(&b_id)));
+            }
+        }
     }
 }
