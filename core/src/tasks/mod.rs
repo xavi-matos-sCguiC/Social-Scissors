@@ -1,6 +1,7 @@
 //! Tasks: the concrete steps each swipe decision expands into.
 
 pub mod generate;
+pub mod queue;
 pub mod types;
 pub mod wording;
 
