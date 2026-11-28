@@ -36,6 +36,8 @@ pub enum QueueError {
     NotClaimable(TaskId),
     #[error("unknown task {0:?}")]
     UnknownTask(TaskId),
+    #[error("task {0:?} is not in a state that allows this")]
+    WrongState(TaskId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,9 +67,18 @@ impl Queue {
         self.tasks.iter_mut().find(|t| &t.id == id)
     }
 
-    fn set(&mut self, id: &TaskId, state: TaskState) {
-        if let Some(t) = self.find_mut(id) {
-            t.state = state;
+    fn find_in(
+        &mut self,
+        id: &TaskId,
+        allowed: fn(&TaskState) -> bool,
+    ) -> Result<&mut Task, QueueError> {
+        let t = self
+            .find_mut(id)
+            .ok_or_else(|| QueueError::UnknownTask(id.clone()))?;
+        if allowed(&t.state) {
+            Ok(t)
+        } else {
+            Err(QueueError::WrongState(id.clone()))
         }
     }
 
@@ -136,17 +147,22 @@ impl Queue {
         Ok(outcome)
     }
 
-    pub fn on_success(&mut self, id: &TaskId) {
-        self.set(id, TaskState::Done);
+    pub fn on_success(&mut self, id: &TaskId) -> Result<(), QueueError> {
+        self.find_in(id, |s| matches!(s, TaskState::Running { .. }))?
+            .state = TaskState::Done;
+        Ok(())
     }
 
-    pub fn on_error(&mut self, id: &TaskId, e: TaskError, now: Timestamp, jitter: f64) {
-        let Some(task) = self.find_mut(id) else {
-            return;
-        };
-        let attempt = match task.state {
-            TaskState::Running { attempt } => attempt,
-            _ => 1,
+    pub fn on_error(
+        &mut self,
+        id: &TaskId,
+        e: TaskError,
+        now: Timestamp,
+        jitter: f64,
+    ) -> Result<(), QueueError> {
+        let task = self.find_in(id, |s| matches!(s, TaskState::Running { .. }))?;
+        let TaskState::Running { attempt } = task.state else {
+            unreachable!("find_in only allows Running")
         };
         let couldnt = |reason: String| TaskState::CouldntFinish { reason };
         task.state = match e {
@@ -183,22 +199,40 @@ impl Queue {
             TaskError::ChangedSinceDecision => TaskState::Cancelled,
             TaskError::PermissionDenied => TaskState::Waiting(WaitReason::Permission),
         };
+        Ok(())
     }
 
-    pub fn mark_opened(&mut self, id: &TaskId) {
-        if let Some(t) = self.find_mut(id) {
-            if t.state == TaskState::Pending {
-                t.state = TaskState::Opened;
+    pub fn mark_opened(&mut self, id: &TaskId) -> Result<(), QueueError> {
+        self.find_in(id, |s| matches!(s, TaskState::Pending))?.state = TaskState::Opened;
+        Ok(())
+    }
+
+    pub fn mark_done(&mut self, id: &TaskId) -> Result<(), QueueError> {
+        self.find_in(id, |s| matches!(s, TaskState::Pending | TaskState::Opened))?
+            .state = TaskState::Done;
+        Ok(())
+    }
+
+    pub fn mark_skipped(&mut self, id: &TaskId) -> Result<(), QueueError> {
+        self.find_in(id, |s| matches!(s, TaskState::Pending | TaskState::Opened))?
+            .state = TaskState::Skipped;
+        Ok(())
+    }
+
+    /// After a restart, anything left running or claimed is re-checked on the next claim.
+    pub fn recover_after_restart(&mut self) {
+        for t in &mut self.tasks {
+            match t.state {
+                TaskState::Running { attempt } => {
+                    t.state = TaskState::RetryAt {
+                        attempt,
+                        at: Timestamp(0),
+                    }
+                }
+                TaskState::Claimed { .. } => t.state = TaskState::Pending,
+                _ => {}
             }
         }
-    }
-
-    pub fn mark_done(&mut self, id: &TaskId) {
-        self.set(id, TaskState::Done);
-    }
-
-    pub fn mark_skipped(&mut self, id: &TaskId) {
-        self.set(id, TaskState::Skipped);
     }
 
     pub fn due_retries(&self, now: Timestamp) -> Vec<TaskId> {
@@ -461,7 +495,7 @@ mod tests {
     }
     fn succeed(q: &mut Queue, id: &TaskId) {
         claim(q, id);
-        q.on_success(id);
+        q.on_success(id).unwrap();
     }
 
     #[test]
@@ -479,7 +513,7 @@ mod tests {
         let mut t = Timestamp(0);
         for a in 1..=6 {
             claim(&mut q, &id);
-            q.on_error(&id, TaskError::Transient, t, 0.0);
+            q.on_error(&id, TaskError::Transient, t, 0.0).unwrap();
             if let TaskState::RetryAt { at, .. } = state(&q, &id) {
                 assert_eq!(at.0 - t.0, 60 * 2i64.pow(a - 1));
                 t = at;
@@ -488,7 +522,7 @@ mod tests {
             }
         }
         claim(&mut q, &id);
-        q.on_error(&id, TaskError::Transient, t, 0.0);
+        q.on_error(&id, TaskError::Transient, t, 0.0).unwrap();
         assert!(matches!(state(&q, &id), TaskState::CouldntFinish { .. }));
     }
     #[test]
@@ -503,7 +537,8 @@ mod tests {
             },
             Timestamp(0),
             0.0,
-        );
+        )
+        .unwrap();
         assert!(matches!(
             state(&q, &id),
             TaskState::RetryAt {
@@ -517,7 +552,7 @@ mod tests {
         let mut q = one_delete();
         let id = first(&q);
         claim(&mut q, &id);
-        q.on_error(&id, TaskError::NotFound, now(), 0.0);
+        q.on_error(&id, TaskError::NotFound, now(), 0.0).unwrap();
         assert_eq!(state(&q, &id), TaskState::Done);
     }
     #[test]
@@ -525,7 +560,8 @@ mod tests {
         let mut q = one_api_report();
         let id = first(&q);
         claim(&mut q, &id);
-        q.on_error(&id, TaskError::UnknownOutcome, now(), 0.0);
+        q.on_error(&id, TaskError::UnknownOutcome, now(), 0.0)
+            .unwrap();
         assert_eq!(state(&q, &id), TaskState::SentUnconfirmed);
         assert!(q.due_retries(Timestamp(i64::MAX)).is_empty());
     }
@@ -564,7 +600,7 @@ mod tests {
         let mut q = queue_with_dana_cut();
         let ids = all_ids(&q);
         succeed(&mut q, &ids[0]);
-        q.mark_opened(&ids[1]);
+        q.mark_opened(&ids[1]).unwrap();
         let out = q.undo(&dana_decision(), &g_dana());
         assert!(out
             .new_tasks
@@ -592,10 +628,12 @@ mod tests {
                 TaskError::AuthExpired(Network::Instagram),
                 now(),
                 0.0,
-            );
+            )
+            .unwrap();
         }
         claim(&mut q, &ids[3]);
-        q.on_error(&ids[3], TaskError::Forbidden(Network::LinkedIn), now(), 0.0);
+        q.on_error(&ids[3], TaskError::Forbidden(Network::LinkedIn), now(), 0.0)
+            .unwrap();
         assert_eq!(q.needs_attention().len(), 2);
         assert_eq!(
             state(&q, &ids[3]),
@@ -627,9 +665,71 @@ mod tests {
         let mut q = one_task();
         let id = first(&q);
         claim(&mut q, &id);
-        q.on_error(&id, TaskError::Transient, Timestamp(0), 0.0);
+        q.on_error(&id, TaskError::Transient, Timestamp(0), 0.0)
+            .unwrap();
         assert_eq!(q.due_retries(Timestamp(60)), vec![id.clone()]);
         claim(&mut q, &id);
         assert_eq!(state(&q, &id), TaskState::Running { attempt: 2 });
+    }
+
+    #[test]
+    fn late_error_after_undo_stays_cancelled() {
+        let mut q = one_delete();
+        let id = first(&q);
+        claim(&mut q, &id);
+        q.undo(&dana_decision(), &g_dana());
+        // The running task is left alone by undo; cancel it as the app would on settle.
+        q.on_error(&id, TaskError::ChangedSinceDecision, now(), 0.0)
+            .unwrap();
+        assert_eq!(state(&q, &id), TaskState::Cancelled);
+        assert!(q
+            .on_error(&id, TaskError::UnknownOutcome, now(), 0.0)
+            .is_err());
+        assert_eq!(state(&q, &id), TaskState::Cancelled);
+        assert!(q.on_success(&id).is_err());
+        assert_eq!(state(&q, &id), TaskState::Cancelled);
+    }
+    #[test]
+    fn transient_on_sent_unconfirmed_is_rejected() {
+        let mut q = one_api_report();
+        let id = first(&q);
+        claim(&mut q, &id);
+        q.on_error(&id, TaskError::UnknownOutcome, now(), 0.0)
+            .unwrap();
+        assert!(q.on_error(&id, TaskError::Transient, now(), 0.0).is_err());
+        assert_eq!(state(&q, &id), TaskState::SentUnconfirmed);
+    }
+    #[test]
+    fn mark_done_on_cancelled_is_rejected() {
+        let mut q = queue_with_dana_cut();
+        let ids = all_ids(&q);
+        q.undo(&dana_decision(), &g_dana());
+        assert!(q.mark_done(&ids[1]).is_err());
+        assert!(q.mark_skipped(&ids[1]).is_err());
+        assert!(q.mark_opened(&ids[1]).is_err());
+        assert_eq!(state(&q, &ids[1]), TaskState::Cancelled);
+    }
+    #[test]
+    fn running_task_recovers_after_restart() {
+        let mut q = queue_with_dana_cut();
+        let ids = all_ids(&q);
+        claim(&mut q, &ids[0]);
+        q.on_error(&ids[0], TaskError::Transient, Timestamp(0), 0.0)
+            .unwrap();
+        claim(&mut q, &ids[0]);
+        q.start_processing(&dev());
+        q.tasks[1].state = TaskState::Claimed { device: dev() };
+        q.recover_after_restart();
+        assert_eq!(
+            state(&q, &ids[0]),
+            TaskState::RetryAt {
+                attempt: 2,
+                at: Timestamp(0)
+            }
+        );
+        assert_eq!(state(&q, &ids[1]), TaskState::Pending);
+        assert_eq!(q.due_retries(Timestamp(0)), vec![ids[0].clone()]);
+        claim(&mut q, &ids[0]);
+        assert_eq!(state(&q, &ids[0]), TaskState::Running { attempt: 3 });
     }
 }
