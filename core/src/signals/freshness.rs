@@ -130,7 +130,7 @@ pub fn familiar_reason_text(r: &FreshReason) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{AccountRef, Network, Record, RecordId};
+    use crate::model::{AccountRef, Answer, Network, Record, RecordId};
 
     #[allow(non_snake_case)]
     fn T(s: i64) -> Timestamp {
@@ -204,12 +204,16 @@ mod tests {
         g.merge(&[a, b]);
         g
     }
-    /// The graph has no public answer setter, so patch the node through serde.
-    fn with_answer(g: Graph, f: FrequencyAnswer, at: i64) -> Graph {
-        let mut v = serde_json::to_value(&g).unwrap();
-        v["nodes"][&n().0]["answer"] =
-            serde_json::json!({"frequency": f, "channels": [], "at": at});
-        serde_json::from_value(v).unwrap()
+    fn with_answer(mut g: Graph, f: FrequencyAnswer, at: i64) -> Graph {
+        g.set_answer(
+            &n(),
+            Some(Answer {
+                frequency: f,
+                channels: vec![],
+                at: T(at),
+            }),
+        );
+        g
     }
     fn g_answer(f: FrequencyAnswer, at: i64) -> Graph {
         with_answer(g_contact_only(), f, at)
