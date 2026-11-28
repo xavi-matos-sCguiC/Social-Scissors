@@ -135,7 +135,12 @@ pub fn find_merge_suggestions(
         if let (Some(h), false) = (r.photo_hash, r.default_avatar) {
             info.photos.insert(h);
         }
-        if let Some(name) = r.display_name.as_deref() {
+        let name = [r.display_name.as_deref(), r.handle.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|n| !n.is_empty());
+        if let Some(name) = name {
             info.names.push(name.to_lowercase());
         }
         info.mutuals = info.mutuals.max(r.mutuals);
@@ -195,6 +200,11 @@ pub fn find_merge_suggestions(
         components.entry(root).or_default().push(i);
     }
 
+    let mut pair_roots: Vec<(usize, PairEvidence)> = vec![];
+    for (i, ev) in pairs {
+        pair_roots.push((find(&mut parent, i), ev));
+    }
+
     let mut out = vec![];
     for (root, members) in components {
         if members.len() < 2 {
@@ -207,11 +217,7 @@ pub fn find_merge_suggestions(
         let (mut phone, mut email, mut photo) = (false, false, false);
         let mut name: Option<f64> = None;
         let mut mutuals: Option<u32> = None;
-        for (i, ev) in pairs
-            .iter()
-            .filter(|(i, _)| find_const(&parent, *i) == root)
-        {
-            let _ = i;
+        for (_, ev) in pair_roots.iter().filter(|(r, _)| *r == root) {
             phone |= ev.phone;
             email |= ev.email;
             photo |= ev.photo;
@@ -253,13 +259,6 @@ pub fn find_merge_suggestions(
     }
     out.sort_by(|a, b| a.nodes.cmp(&b.nodes));
     out
-}
-
-fn find_const(parent: &[usize], mut i: usize) -> usize {
-    while parent[i] != i {
-        i = parent[i];
-    }
-    i
 }
 
 /// Plain-language reason shown on the merge card.
@@ -512,6 +511,17 @@ mod tests {
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].evidence, vec![DupEvidence::SameEmail]);
         assert_eq!(evidence_text(&s[0]), "Same email on both accounts");
+    }
+    #[test]
+    fn nameless_nodes_are_not_similar() {
+        let mut g = Graph::default();
+        for (id, name) in [("a", ""), ("b", "   "), ("c", "")] {
+            let mut r = rec(id, acct("icloud"), name);
+            r.mutuals = 5;
+            r.photo_hash = Some(4);
+            g.insert_record(r);
+        }
+        assert!(find_merge_suggestions(&g, "1", &Default::default()).is_empty());
     }
     #[test]
     fn evidence_text_examples() {
