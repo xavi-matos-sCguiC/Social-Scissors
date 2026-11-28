@@ -5,6 +5,7 @@ pub mod decisions;
 pub mod deck;
 pub mod graph;
 pub mod guards;
+pub mod integrity;
 pub mod links;
 pub mod model;
 pub mod signals;
