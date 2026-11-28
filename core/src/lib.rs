@@ -4,4 +4,5 @@ pub mod config;
 pub mod graph;
 pub mod links;
 pub mod model;
+pub mod signals;
 pub mod time;
