@@ -4,6 +4,7 @@ pub mod config;
 pub mod decisions;
 pub mod deck;
 pub mod graph;
+pub mod guards;
 pub mod links;
 pub mod model;
 pub mod signals;
