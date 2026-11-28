@@ -1,6 +1,6 @@
 //! Identity graph: records grouped into person nodes. BTreeMaps keep iteration deterministic.
 
-use crate::model::{Node, NodeId, Record, RecordId, SoftLink};
+use crate::model::{Answer, Node, NodeId, Record, RecordId, SoftLink};
 use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -145,6 +145,13 @@ impl Graph {
         n.records.retain(|x| x != r);
         if n.records.is_empty() {
             self.nodes.remove(&nid);
+        }
+    }
+
+    /// Store or clear the user's frequency answer. No-op for an unknown node.
+    pub fn set_answer(&mut self, node: &NodeId, answer: Option<Answer>) {
+        if let Some(n) = self.nodes.get_mut(node) {
+            n.answer = answer;
         }
     }
 
@@ -299,5 +306,21 @@ mod tests {
                 assert!(n.soft_links.iter().all(|l| !l.records.contains(&b_id)));
             }
         }
+    }
+
+    #[test]
+    fn set_answer_stores_and_clears() {
+        let mut g = Graph::default();
+        let n = g.insert_record(rec("a"));
+        let a = Answer {
+            frequency: FrequencyAnswer::ThisWeek,
+            channels: vec![],
+            at: Timestamp(5),
+        };
+        g.set_answer(&n, Some(a.clone()));
+        assert_eq!(g.node(&n).unwrap().answer, Some(a));
+        g.set_answer(&n, None);
+        assert_eq!(g.node(&n).unwrap().answer, None);
+        g.set_answer(&NodeId("missing".into()), None);
     }
 }
