@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod decisions;
 pub mod deck;
 pub mod graph;
 pub mod links;
