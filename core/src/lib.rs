@@ -8,4 +8,5 @@ pub mod guards;
 pub mod links;
 pub mod model;
 pub mod signals;
+pub mod tasks;
 pub mod time;
