@@ -35,7 +35,12 @@ impl Graph {
         self.record_node.insert(rid.clone(), nid.clone());
         self.nodes.insert(
             nid.clone(),
-            Node { id: nid.clone(), records: vec![rid], soft_links: vec![], answer: None },
+            Node {
+                id: nid.clone(),
+                records: vec![rid],
+                soft_links: vec![],
+                answer: None,
+            },
         );
         nid
     }
@@ -51,7 +56,10 @@ impl Graph {
     /// # Panics
     /// Panics if none of `nodes` exist in the graph.
     pub fn merge(&mut self, nodes: &[NodeId]) -> NodeId {
-        let ids: BTreeSet<&NodeId> = nodes.iter().filter(|n| self.nodes.contains_key(*n)).collect();
+        let ids: BTreeSet<&NodeId> = nodes
+            .iter()
+            .filter(|n| self.nodes.contains_key(*n))
+            .collect();
         let target = (*ids.iter().next().expect("merge: no existing nodes given")).clone();
         let others: Vec<NodeId> = ids.into_iter().filter(|n| **n != target).cloned().collect();
         for o in others {
@@ -70,11 +78,24 @@ impl Graph {
     }
 
     /// Split a node into one node per record. The first record keeps the
-    /// original node id and its answer; the others get fresh ids. Soft links
-    /// are dropped, as they described the now-dissolved grouping.
+    /// original node id and its answer; the others get fresh ids. Each soft
+    /// link is kept intact (still referencing all its records) on the
+    /// resulting node holding the link's first record still in the graph;
+    /// if none remain, it stays on the original-id node.
     pub fn split(&mut self, node: &NodeId) -> Vec<NodeId> {
-        let Some(n) = self.nodes.remove(node) else { return vec![] };
+        let Some(n) = self.nodes.remove(node) else {
+            return vec![];
+        };
         let mut out = Vec::with_capacity(n.records.len());
+        let mut links: Vec<Vec<SoftLink>> = vec![vec![]; n.records.len()];
+        for l in n.soft_links {
+            let idx = l
+                .records
+                .iter()
+                .find_map(|lr| n.records.iter().position(|r| r == lr))
+                .unwrap_or(0);
+            links[idx].push(l);
+        }
         for (i, r) in n.records.into_iter().enumerate() {
             let (nid, answer) = if i == 0 {
                 (node.clone(), n.answer.clone())
@@ -84,7 +105,12 @@ impl Graph {
             self.record_node.insert(r.clone(), nid.clone());
             self.nodes.insert(
                 nid.clone(),
-                Node { id: nid.clone(), records: vec![r], soft_links: vec![], answer },
+                Node {
+                    id: nid.clone(),
+                    records: vec![r],
+                    soft_links: std::mem::take(&mut links[i]),
+                    answer,
+                },
             );
             out.push(nid);
         }
@@ -101,8 +127,12 @@ impl Graph {
     /// is also pruned from soft links, and links left with under two records are dropped.
     pub fn remove_record(&mut self, r: &RecordId) {
         self.records.remove(r);
-        let Some(nid) = self.record_node.remove(r) else { return };
-        let Some(n) = self.nodes.get_mut(&nid) else { return };
+        let Some(nid) = self.record_node.remove(r) else {
+            return;
+        };
+        let Some(n) = self.nodes.get_mut(&nid) else {
+            return;
+        };
         n.records.retain(|x| x != r);
         if n.records.is_empty() {
             self.nodes.remove(&nid);
@@ -125,7 +155,12 @@ impl Graph {
     pub fn records_of(&self, n: &NodeId) -> Vec<&Record> {
         self.nodes
             .get(n)
-            .map(|n| n.records.iter().filter_map(|r| self.records.get(r)).collect())
+            .map(|n| {
+                n.records
+                    .iter()
+                    .filter_map(|r| self.records.get(r))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -160,26 +195,85 @@ mod tests {
         }
     }
 
-    #[test] fn insert_creates_single_record_node() {
-        let mut g = Graph::default(); let n = g.insert_record(rec("contacts:1"));
-        assert_eq!(g.node(&n).unwrap().records, vec![RecordId("contacts:1".into())]);
+    #[test]
+    fn insert_creates_single_record_node() {
+        let mut g = Graph::default();
+        let n = g.insert_record(rec("contacts:1"));
+        assert_eq!(
+            g.node(&n).unwrap().records,
+            vec![RecordId("contacts:1".into())]
+        );
         assert_eq!(g.node_of(&RecordId("contacts:1".into())), Some(&n));
     }
-    #[test] fn merge_then_split_round_trips() {
-        let mut g = Graph::default(); let a = g.insert_record(rec("a")); let b = g.insert_record(rec("b"));
+    #[test]
+    fn merge_then_split_round_trips() {
+        let mut g = Graph::default();
+        let a = g.insert_record(rec("a"));
+        let b = g.insert_record(rec("b"));
         let m = g.merge(&[a.clone(), b.clone()]);
         assert_eq!(g.records_of(&m).len(), 2);
-        let parts = g.split(&m); assert_eq!(parts.len(), 2);
+        let parts = g.split(&m);
+        assert_eq!(parts.len(), 2);
         assert!(parts.iter().all(|p| g.records_of(p).len() == 1));
     }
-    #[test] fn soft_link_is_stored_on_node() {
-        let mut g = Graph::default(); let a = g.insert_record(rec("a")); let b = g.insert_record(rec("b"));
+    #[test]
+    fn soft_link_is_stored_on_node() {
+        let mut g = Graph::default();
+        let a = g.insert_record(rec("a"));
+        let b = g.insert_record(rec("b"));
         let m = g.merge(&[a, b]);
-        g.add_soft_link(&m, vec![RecordId("a".into()), RecordId("b".into())], Timestamp(100));
+        g.add_soft_link(
+            &m,
+            vec![RecordId("a".into()), RecordId("b".into())],
+            Timestamp(100),
+        );
         assert_eq!(g.node(&m).unwrap().soft_links.len(), 1);
     }
-    #[test] fn removing_last_record_drops_node() {
-        let mut g = Graph::default(); let a = g.insert_record(rec("a"));
-        g.remove_record(&RecordId("a".into())); assert!(g.node(&a).is_none());
+    #[test]
+    fn removing_last_record_drops_node() {
+        let mut g = Graph::default();
+        let a = g.insert_record(rec("a"));
+        g.remove_record(&RecordId("a".into()));
+        assert!(g.node(&a).is_none());
+    }
+    #[test]
+    fn split_keeps_soft_links() {
+        let mut g = Graph::default();
+        let a = g.insert_record(rec("a"));
+        let b = g.insert_record(rec("b"));
+        let m = g.merge(&[a, b]);
+        let ids = vec![RecordId("a".into()), RecordId("b".into())];
+        g.add_soft_link(&m, ids.clone(), Timestamp(100));
+        let parts = g.split(&m);
+        let links: Vec<&SoftLink> = parts
+            .iter()
+            .flat_map(|p| g.node(p).unwrap().soft_links.iter())
+            .collect();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].records, ids);
+        assert_eq!(links[0].at, Timestamp(100));
+    }
+    #[test]
+    fn merge_returns_lowest_input_id() {
+        let mut g = Graph::default();
+        let a = g.insert_record(rec("a"));
+        let b = g.insert_record(rec("b"));
+        let c = g.insert_record(rec("c"));
+        let m = g.merge(&[c.clone(), b.clone(), a.clone()]);
+        assert_eq!(m, a.min(b).min(c));
+        let parts = g.split(&m);
+        let mut ids: Vec<RecordId> = parts
+            .iter()
+            .flat_map(|p| g.node(p).unwrap().records.clone())
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec![
+                RecordId("a".into()),
+                RecordId("b".into()),
+                RecordId("c".into())
+            ]
+        );
     }
 }

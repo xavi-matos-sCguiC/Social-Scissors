@@ -25,7 +25,10 @@ mod tests {
 
     #[test]
     fn days_and_secs() {
-        assert_eq!(Timestamp::days_between(Timestamp(0), Timestamp(86_400 * 3 + 5)), 3);
+        assert_eq!(
+            Timestamp::days_between(Timestamp(0), Timestamp(86_400 * 3 + 5)),
+            3
+        );
         assert_eq!(Timestamp::days_between(Timestamp(86_400), Timestamp(0)), -1);
         assert_eq!(Timestamp(10).plus_secs(5), Timestamp(15));
     }
