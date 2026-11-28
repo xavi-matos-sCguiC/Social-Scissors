@@ -163,6 +163,11 @@ impl Graph {
         self.nodes.get(n)
     }
 
+    /// Every record in the graph, in id order.
+    pub fn all_records(&self) -> impl Iterator<Item = &Record> {
+        self.records.values()
+    }
+
     pub fn records_of(&self, n: &NodeId) -> Vec<&Record> {
         self.nodes
             .get(n)
