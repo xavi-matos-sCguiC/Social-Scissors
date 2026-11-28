@@ -121,7 +121,7 @@ pub fn compose_batch(
                 !records_of_node(pool, node).iter().any(|x| held.contains(x))
             }
             Card::Merge(_) => kept_merges.contains(&r),
-            Card::Verification { .. } => true,
+            Card::Verification { records, .. } => !records.iter().any(|x| held.contains(x)),
         };
         if ok && seen.insert(r) {
             remaining.push(c.clone());
@@ -276,28 +276,21 @@ mod tests {
     fn pool_with_fresh(n: usize) -> CardPool {
         pool_with(0, 0, 0, 0, 0, n)
     }
+    /// Two merges overlap on contacts:shared; the shared node and a verification also hold it.
+    /// Eligible cards stay under BATCH_SIZE so every survivor is always drawn.
     fn pool_overlapping_merges() -> CardPool {
-        let mut p = pool_with(2, 2, 0, 2, 2, 4);
+        let mut p = pool_with(0, 0, 0, 1, 1, 1);
         node_card(&mut p, "shared", CardKind::Fresh);
-        for n in ["left", "right"] {
-            p.held_records
-                .insert(nid(n), vec![RecordId(format!("contacts:{n}"))]);
+        let shared = RecordId("contacts:shared".into());
+        for n in ["left", "right", "x1", "x2"] {
+            let mut recs = vec![RecordId(format!("contacts:{n}"))];
+            if n == "left" || n == "right" {
+                recs.push(shared.clone());
+            }
+            p.held_records.insert(nid(n), recs);
         }
-        // "shared" node and the merges both contain the record contacts:shared.
-        p.held_records
-            .get_mut(&nid("left"))
-            .unwrap()
-            .push(RecordId("contacts:shared".into()));
-        p.held_records
-            .get_mut(&nid("right"))
-            .unwrap()
-            .push(RecordId("contacts:shared".into()));
         merge_card(&mut p, "left", "x1");
         merge_card(&mut p, "right", "x2");
-        for n in ["x1", "x2"] {
-            p.held_records
-                .insert(nid(n), vec![RecordId(format!("contacts:{n}"))]);
-        }
         p
     }
     fn count_kind(b: &Batch, k: CardKind) -> usize {
@@ -306,9 +299,7 @@ mod tests {
     fn unique_refs(b: &Batch) -> usize {
         b.cards.iter().map(card_ref).collect::<BTreeSet<_>>().len()
     }
-    fn contains_node_card_for(b: &Batch, rec: &str) -> bool {
-        // fixture: the batch's pool is rebuilt, so check by node id convention
-        let p = pool_overlapping_merges();
+    fn contains_node_card_for(p: &CardPool, b: &Batch, rec: &str) -> bool {
         b.cards.iter().any(|c| match c {
             Card::Node { node, .. } => p
                 .held_records
@@ -376,14 +367,46 @@ mod tests {
     }
     #[test]
     fn record_in_two_suggestions_held_until_both_resolved() {
-        let b = compose_batch(
-            &pool_overlapping_merges(),
-            &mut Default::default(),
-            &mut rng(5),
-            now(),
-        );
-        assert_eq!(count_kind(&b, CardKind::Merge), 1);
-        assert!(!contains_node_card_for(&b, "contacts:shared"));
+        let p = pool_overlapping_merges();
+        for seed in 0..50 {
+            let b = compose_batch(&p, &mut Default::default(), &mut rng(seed), now());
+            assert_eq!(count_kind(&b, CardKind::Merge), 1, "seed {seed}");
+            assert!(
+                !contains_node_card_for(&p, &b, "contacts:shared"),
+                "seed {seed}"
+            );
+        }
+    }
+    #[test]
+    fn held_merge_surfaces_after_first_resolved() {
+        let mut p = pool_overlapping_merges();
+        let kept = p
+            .cards
+            .iter()
+            .filter(|c| matches!(c, Card::Merge(_)))
+            .min_by_key(|c| card_ref(c))
+            .map(card_ref)
+            .unwrap();
+        p.cards.retain(|c| card_ref(c) != kept);
+        for seed in 0..50 {
+            let b = compose_batch(&p, &mut Default::default(), &mut rng(seed), now());
+            assert_eq!(count_kind(&b, CardKind::Merge), 1, "seed {seed}");
+            assert!(b.cards.iter().all(|c| card_ref(c) != kept));
+        }
+    }
+    #[test]
+    fn verification_on_held_record_is_held() {
+        let mut p = pool_overlapping_merges();
+        p.cards.push(Card::Verification {
+            kind: VerificationKind::Reappeared,
+            records: vec![RecordId("contacts:shared".into())],
+            at: now(),
+        });
+        verification(&mut p, 99); // unrelated one must still appear
+        for seed in 0..50 {
+            let b = compose_batch(&p, &mut Default::default(), &mut rng(seed), now());
+            assert_eq!(count_kind(&b, CardKind::Verification), 1, "seed {seed}");
+        }
     }
     #[test]
     fn same_seed_same_batch() {
