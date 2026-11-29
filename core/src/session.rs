@@ -11,7 +11,9 @@ use crate::decisions::{
     Action, Decision, DecisionId, DecisionLog, LogError, LogStore, MergeResolution,
 };
 use crate::deck::batch::{compose_batch, Batch, CalibrationHistory, CardPool};
-use crate::deck::cards::{card_ref, classify_node, same_verification, Card, CardKind, CardRef};
+use crate::deck::cards::{
+    card_ref, classify_node, same_verification, Card, CardKind, CardRef, VerificationKind,
+};
 use crate::deck::labels::{labels, DirectionLabels};
 use crate::graph::Graph;
 use crate::guards::{guard_for, BreakKind, Guard, GuardSession};
@@ -43,6 +45,25 @@ pub enum SessionError {
     /// snapshot would clobber that change.
     #[error("the people involved changed since this decision, so it can't be undone here")]
     CannotUndoGraphChanged,
+    #[error("this decision doesn't fit the card: {0}")]
+    InvalidDecision(InvalidDecision),
+}
+
+/// Why `decide` refused a decision. Nothing is logged for a refused decision.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidDecision {
+    #[error("this card doesn't offer that action")]
+    ActionNotForCard,
+    #[error("combining needs at least two copies")]
+    CombineNeedsTwo,
+    #[error("{0:?} is not on this card")]
+    CombineRecordNotOnCard(RecordId),
+    #[error("the account to keep them in holds none of the chosen copies")]
+    CombineKeepInNotChosen,
+    #[error("{0:?} is in a read-only account and can't be combined")]
+    CombineReadOnly(RecordId),
+    #[error("{0:?} is not one of the versions on this card")]
+    VersionNotOnCard(RecordId),
 }
 
 /// What a decision's graph effect replaced: the previous value of every node
@@ -381,6 +402,75 @@ impl<S: LogStore> Session<S> {
         }
     }
 
+    /// Checks that the action is one this card offers and, for a combine,
+    /// that the copies and account make sense (§6.2, §6.8, §11.6).
+    fn validate(&self, c: &Card, a: &Action) -> Result<(), InvalidDecision> {
+        use Action as A;
+        let deferral = matches!(a, A::Later | A::Check);
+        let fits = deferral
+            || match c {
+                Card::Node { .. } => {
+                    matches!(a, A::Keep { .. } | A::Cut { .. } | A::Answer(_))
+                }
+                Card::Merge(_) => matches!(a, A::SamePerson(_) | A::DifferentPeople),
+                Card::Verification { kind, .. } => match kind {
+                    VerificationKind::Disappeared { .. }
+                    | VerificationKind::MassDisappearance { .. } => {
+                        matches!(a, A::Restore | A::LetGo)
+                    }
+                    VerificationKind::Reappeared => matches!(a, A::Keep { .. } | A::Cut { .. }),
+                    VerificationKind::ConflictingEdit => {
+                        matches!(a, A::KeepOneVersion(_) | A::KeepBoth | A::Separate)
+                    }
+                },
+            };
+        if !fits {
+            return Err(InvalidDecision::ActionNotForCard);
+        }
+        match (c, a) {
+            (Card::Verification { records, .. }, A::KeepOneVersion(r)) if !records.contains(r) => {
+                Err(InvalidDecision::VersionNotOnCard(r.clone()))
+            }
+            (Card::Merge(m), A::SamePerson(MergeResolution::Combine { chosen, keep_in })) => {
+                let on_card: Vec<&RecordId> = m
+                    .nodes
+                    .iter()
+                    .filter_map(|n| self.graph.node(n))
+                    .flat_map(|n| n.records.iter())
+                    .collect();
+                let distinct: BTreeSet<&RecordId> = chosen.iter().collect();
+                if distinct.len() < 2 {
+                    return Err(InvalidDecision::CombineNeedsTwo);
+                }
+                if let Some(r) = chosen.iter().find(|r| !on_card.contains(r)) {
+                    return Err(InvalidDecision::CombineRecordNotOnCard(r.clone()));
+                }
+                let read_only = |r: &RecordId| {
+                    matches!(self.graph.record(r).map(|r| &r.source),
+                        Some(Source::Contacts(acct)) if acct.read_only)
+                };
+                // A chosen read-only copy first, then any on the card: §6.8
+                // offers only "Keep both copies" when one record can't change.
+                let ro = chosen
+                    .iter()
+                    .find(|r| read_only(r))
+                    .or_else(|| on_card.iter().copied().find(|r| read_only(r)));
+                if let Some(r) = ro {
+                    return Err(InvalidDecision::CombineReadOnly(r.clone()));
+                }
+                let kept = chosen.iter().any(|r| {
+                    matches!(self.graph.record(r).map(|r| &r.source),
+                        Some(Source::Contacts(acct)) if acct.id == keep_in.id)
+                });
+                if !kept {
+                    return Err(InvalidDecision::CombineKeepInNotChosen);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn decide(
         &mut self,
         c: &Card,
@@ -395,6 +485,8 @@ impl<S: LogStore> Session<S> {
         if !known {
             return Err(SessionError::UnknownCard);
         }
+        self.validate(c, &a)
+            .map_err(SessionError::InvalidDecision)?;
 
         // 1. An unclear node needs a frequency answer before a Keep or Cut. The
         //    kind comes from the graph now, not from the card the caller holds.
