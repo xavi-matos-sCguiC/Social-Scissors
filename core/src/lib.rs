@@ -8,6 +8,9 @@ pub mod guards;
 pub mod integrity;
 pub mod links;
 pub mod model;
+pub mod session;
 pub mod signals;
 pub mod tasks;
 pub mod time;
+
+pub use session::{DecideOutcome, Session, SessionError};

@@ -1,0 +1,428 @@
+//! The session facade: the surface the apps bind to. It ties the graph,
+//! signals, deck, decision log, guards and task queue together.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+
+use crate::config::FREQUENCY_REASK_DAYS;
+use crate::decisions::{
+    Action, Decision, DecisionId, DecisionLog, LogError, LogStore, MergeResolution,
+};
+use crate::deck::batch::{compose_batch, Batch, CalibrationHistory, CardPool};
+use crate::deck::cards::{card_ref, classify_node, Card, CardKind, CardRef};
+use crate::deck::labels::{labels, DirectionLabels};
+use crate::graph::Graph;
+use crate::guards::{guard_for, BreakKind, Guard, GuardSession};
+use crate::integrity::Reconciliation;
+use crate::model::{DeviceId, Node, NodeId, Record, RecordId, Source};
+use crate::signals::duplicates::find_merge_suggestions;
+use crate::tasks::queue::Queue;
+use crate::tasks::tasks_for;
+use crate::time::Timestamp;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DecideOutcome {
+    Recorded { tasks: usize },
+    NeedsConfirmation(Guard),
+    NeedsAnswerFirst,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error(transparent)]
+    Log(#[from] LogError),
+    #[error("nothing to undo")]
+    NothingToUndo,
+    #[error("the card refers to people no longer in the graph")]
+    UnknownCard,
+}
+
+/// What a decision's graph effect replaced: the previous value of every node
+/// and record it touched (`None` when it did not exist before).
+#[derive(Debug, Clone, Default)]
+struct GraphUndo {
+    nodes: Vec<(NodeId, Option<Node>)>,
+    records: Vec<(RecordId, Option<Record>)>,
+}
+
+pub struct Session<S: LogStore> {
+    graph: Graph,
+    log: DecisionLog<S>,
+    device: DeviceId,
+    rng: ChaCha8Rng,
+    default_country: String,
+    queue: Queue,
+    guards: GuardSession,
+    history: CalibrationHistory,
+    /// Verification cards from reconciliation, kept until decided.
+    verifications: Vec<Card>,
+    undo: BTreeMap<DecisionId, GraphUndo>,
+}
+
+/// Later and Check hand the card back; it returns marked "Back from earlier".
+fn is_returning_action(a: &Action) -> bool {
+    matches!(a, Action::Later | Action::Check)
+}
+
+/// Still to be swiped: undecided, returning, or only answered so far.
+fn is_open(latest: Option<&Decision>) -> bool {
+    latest.is_none_or(|d| is_returning_action(&d.action) || matches!(d.action, Action::Answer(_)))
+}
+
+fn card_nodes(c: &Card, g: &Graph) -> Vec<NodeId> {
+    match c {
+        Card::Node { node, .. } => vec![node.clone()],
+        Card::Merge(m) => m.nodes.clone(),
+        Card::Verification { records, .. } => {
+            let mut out: Vec<NodeId> = vec![];
+            for r in records {
+                if let Some(n) = g.node_of(r) {
+                    if !out.contains(n) {
+                        out.push(n.clone());
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+impl<S: LogStore> Session<S> {
+    pub fn new(
+        graph: Graph,
+        log: DecisionLog<S>,
+        device: DeviceId,
+        seed: u64,
+        default_country: String,
+    ) -> Self {
+        Self {
+            graph,
+            log,
+            device,
+            rng: ChaCha8Rng::seed_from_u64(seed),
+            default_country,
+            queue: Queue::new(),
+            guards: GuardSession::default(),
+            history: CalibrationHistory::default(),
+            verifications: vec![],
+            undo: BTreeMap::new(),
+        }
+    }
+
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+
+    pub fn log(&self) -> &DecisionLog<S> {
+        &self.log
+    }
+
+    /// Latest non-undone decision per card, in one pass (same answer as
+    /// `DecisionLog::latest_for`, without its per-card scan).
+    fn latest_by_card(&self) -> BTreeMap<CardRef, &Decision> {
+        let ds = self.log.decisions();
+        let undone: BTreeSet<&DecisionId> = ds.iter().filter_map(|d| d.undoes.as_ref()).collect();
+        let mut out = BTreeMap::new();
+        for d in ds {
+            if d.undoes.is_none() && !undone.contains(&d.id) {
+                out.insert(d.card.clone(), d);
+            }
+        }
+        out
+    }
+
+    /// Every candidate card: open node cards, merge suggestions, and stored
+    /// verification cards. Returning cards come last.
+    pub fn pool(&self, now: Timestamp) -> CardPool {
+        let latest = self.latest_by_card();
+        let dismissed: BTreeSet<Vec<NodeId>> = latest
+            .iter()
+            .filter_map(|(r, d)| match r {
+                CardRef::Merge(nodes) if d.action == Action::DifferentPeople => Some(nodes.clone()),
+                _ => None,
+            })
+            .collect();
+
+        let mut candidates: Vec<Card> = self
+            .graph
+            .nodes()
+            .map(|n| Card::Node {
+                node: n.id.clone(),
+                kind: classify_node(&self.graph, &n.id, now),
+            })
+            .collect();
+        candidates.extend(
+            find_merge_suggestions(&self.graph, &self.default_country, &dismissed)
+                .into_iter()
+                .map(Card::Merge),
+        );
+        candidates.extend(self.verifications.iter().cloned());
+
+        let (mut fresh, mut returning) = (vec![], vec![]);
+        for c in candidates {
+            let d = latest.get(&card_ref(&c)).copied();
+            if !is_open(d) {
+                continue;
+            }
+            if d.is_some_and(|d| is_returning_action(&d.action)) {
+                returning.push(c);
+            } else {
+                fresh.push(c);
+            }
+        }
+        fresh.extend(returning);
+
+        let mut held_records = BTreeMap::new();
+        for c in &fresh {
+            for n in card_nodes(c, &self.graph) {
+                if let Some(node) = self.graph.node(&n) {
+                    held_records.insert(n, node.records.clone());
+                }
+            }
+        }
+        CardPool {
+            cards: fresh,
+            held_records,
+        }
+    }
+
+    /// True when the card was put off with Later or Check ("Back from earlier").
+    pub fn is_returning(&self, c: &Card) -> bool {
+        self.log
+            .latest_for(&card_ref(c))
+            .is_some_and(|d| is_returning_action(&d.action))
+    }
+
+    pub fn next_batch(&mut self, now: Timestamp) -> Batch {
+        let pool = self.pool(now);
+        compose_batch(&pool, &mut self.history, &mut self.rng, now)
+    }
+
+    pub fn labels(&self, c: &Card) -> DirectionLabels {
+        labels(c, &self.graph)
+    }
+
+    fn has_live_answer(&self, n: &NodeId, now: Timestamp) -> bool {
+        self.graph
+            .node(n)
+            .and_then(|n| n.answer.as_ref())
+            .is_some_and(|a| Timestamp::days_between(a.at, now) <= FREQUENCY_REASK_DAYS)
+    }
+
+    fn snapshot(&self, nodes: &[NodeId], records: &[RecordId]) -> GraphUndo {
+        GraphUndo {
+            nodes: nodes
+                .iter()
+                .map(|n| (n.clone(), self.graph.node(n).cloned()))
+                .collect(),
+            records: records
+                .iter()
+                .map(|r| (r.clone(), self.graph.record(r).cloned()))
+                .collect(),
+        }
+    }
+
+    fn restore(&mut self, u: GraphUndo) {
+        for (_, r) in u.records {
+            if let Some(r) = r {
+                self.graph.restore_record(r);
+            }
+        }
+        for (id, n) in &u.nodes {
+            if n.is_none() {
+                self.graph.remove_node(id);
+            }
+        }
+        for (_, n) in u.nodes {
+            if let Some(n) = n {
+                self.graph.restore_node(n);
+            }
+        }
+    }
+
+    /// Applies a recorded decision's graph effect and returns what it replaced.
+    fn apply_graph_effect(&mut self, c: &Card, a: &Action, now: Timestamp) -> Option<GraphUndo> {
+        match (c, a) {
+            (Card::Merge(m), Action::SamePerson(res)) => {
+                let nodes: Vec<NodeId> = m
+                    .nodes
+                    .iter()
+                    .filter(|n| self.graph.node(n).is_some())
+                    .cloned()
+                    .collect();
+                if nodes.is_empty() {
+                    return None;
+                }
+                let undo = self.snapshot(&nodes, &[]);
+                let target = self.graph.merge(&nodes);
+                let all: Vec<RecordId> = self
+                    .graph
+                    .node(&target)
+                    .map(|n| n.records.clone())
+                    .unwrap_or_default();
+                match res {
+                    MergeResolution::PlatformLink => {}
+                    MergeResolution::SoftLink => self.graph.add_soft_link(&target, all, now),
+                    MergeResolution::Combine { chosen, keep_in } => {
+                        let mut linked: Vec<RecordId> = all
+                            .iter()
+                            .filter(|r| !chosen.contains(r))
+                            .cloned()
+                            .collect();
+                        if !linked.is_empty() {
+                            let kept = chosen.iter().find(|r| {
+                                matches!(self.graph.record(r).map(|r| &r.source),
+                                    Some(Source::Contacts(acct)) if acct.id == keep_in.id)
+                            });
+                            linked.extend(kept.cloned());
+                            self.graph.add_soft_link(&target, linked, now);
+                        }
+                    }
+                }
+                Some(undo)
+            }
+            (Card::Node { node, .. }, Action::Answer(ans)) => {
+                let undo = self.snapshot(std::slice::from_ref(node), &[]);
+                self.graph.set_answer(node, Some(ans.clone()));
+                Some(undo)
+            }
+            (Card::Verification { records, .. }, Action::LetGo) => {
+                // remove_record also prunes soft links held on other nodes.
+                let mut nodes = card_nodes(c, &self.graph);
+                for n in self.graph.nodes() {
+                    let refers = n
+                        .soft_links
+                        .iter()
+                        .any(|l| l.records.iter().any(|r| records.contains(r)));
+                    if refers && !nodes.contains(&n.id) {
+                        nodes.push(n.id.clone());
+                    }
+                }
+                let undo = self.snapshot(&nodes, records);
+                for r in records {
+                    self.graph.remove_record(r);
+                }
+                Some(undo)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn decide(
+        &mut self,
+        c: &Card,
+        a: Action,
+        now: Timestamp,
+    ) -> Result<DecideOutcome, SessionError> {
+        let known = match c {
+            Card::Node { node, .. } => self.graph.node(node).is_some(),
+            Card::Merge(m) => m.nodes.iter().all(|n| self.graph.node(n).is_some()),
+            Card::Verification { .. } => true,
+        };
+        if !known {
+            return Err(SessionError::UnknownCard);
+        }
+
+        // 1. An unclear card needs a frequency answer before a Keep or Cut.
+        if let Card::Node {
+            node,
+            kind: CardKind::Unclear,
+        } = c
+        {
+            if !self.has_live_answer(node, now) && !matches!(a, Action::Later | Action::Answer(_)) {
+                return Ok(DecideOutcome::NeedsAnswerFirst);
+            }
+        }
+
+        // 2. Swipes that look like mistakes ask first; nothing is written.
+        if let Some(g) = guard_for(c, &a, &self.graph, now) {
+            return Ok(DecideOutcome::NeedsConfirmation(g));
+        }
+
+        // 3. The durable log write comes before any other change.
+        let d = Decision {
+            id: DecisionId::new_id(&mut self.rng),
+            card: card_ref(c),
+            action: a,
+            at: now,
+            device: self.device.clone(),
+            undoes: None,
+        };
+        self.log.append(d.clone())?;
+
+        // 4. Graph effects, remembered for Undo.
+        if let Some(u) = self.apply_graph_effect(c, &d.action, now) {
+            self.undo.insert(d.id.clone(), u);
+        }
+
+        // 5. Tasks.
+        let tasks = tasks_for(&d, c, &self.graph, now);
+        let n = tasks.len();
+        self.queue.enqueue(tasks);
+        Ok(DecideOutcome::Recorded { tasks: n })
+    }
+
+    pub fn mistake(&mut self, g: &Guard) -> Option<BreakKind> {
+        self.guards.record_mistake(g)
+    }
+
+    pub fn keep_going(&mut self) {
+        self.guards.reset();
+    }
+
+    /// Undoes the most recent decision that is not itself an undo and has not
+    /// been undone: logs the undo, restores the graph, and unwinds its tasks.
+    pub fn undo_last(&mut self, now: Timestamp) -> Result<(), SessionError> {
+        let ds = self.log.decisions();
+        let undone: BTreeSet<&DecisionId> = ds.iter().filter_map(|d| d.undoes.as_ref()).collect();
+        let last = ds
+            .iter()
+            .rev()
+            .find(|d| d.undoes.is_none() && !undone.contains(&d.id))
+            .cloned()
+            .ok_or(SessionError::NothingToUndo)?;
+        let u = Decision {
+            id: DecisionId::new_id(&mut self.rng),
+            card: last.card.clone(),
+            // Ignored on replay because `undoes` is set.
+            action: last.action.clone(),
+            at: now,
+            device: self.device.clone(),
+            undoes: Some(last.id.clone()),
+        };
+        self.log.append(u)?;
+        if let Some(snap) = self.undo.remove(&last.id) {
+            self.restore(snap);
+        }
+        self.queue.undo(&last.id, &self.graph);
+        Ok(())
+    }
+
+    pub fn queue(&mut self) -> &mut Queue {
+        &mut self.queue
+    }
+
+    /// Takes in a source re-read: adds and updates go into the graph, new
+    /// verification cards wait for the pool, and verified cuts are finished
+    /// and removed. Disappeared-but-undecided records stay until Let go.
+    pub fn absorb(&mut self, r: Reconciliation) {
+        for rec in r.added {
+            self.graph.insert_record(rec);
+        }
+        for (_, new) in r.updated {
+            self.graph.insert_record(new);
+        }
+        for c in r.cards {
+            let key = card_ref(&c);
+            if !self.verifications.iter().any(|v| card_ref(v) == key) {
+                self.verifications.push(c);
+            }
+        }
+        for id in r.verified_cuts {
+            self.queue.mark_verified(&id);
+            self.graph.remove_record(&id);
+        }
+    }
+}

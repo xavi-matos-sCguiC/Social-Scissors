@@ -155,6 +155,37 @@ impl Graph {
         }
     }
 
+    /// Put a node back exactly as given (Undo) and map its records to it.
+    /// Does not touch other nodes that may still list the same records.
+    pub fn restore_node(&mut self, n: Node) {
+        for r in &n.records {
+            self.record_node.insert(r.clone(), n.id.clone());
+        }
+        self.nodes.insert(n.id.clone(), n);
+    }
+
+    /// Drop a node and the record mappings that point at it. Record data is kept.
+    pub fn remove_node(&mut self, n: &NodeId) {
+        let Some(node) = self.nodes.remove(n) else {
+            return;
+        };
+        for r in node.records {
+            if self.record_node.get(&r) == Some(n) {
+                self.record_node.remove(&r);
+            }
+        }
+    }
+
+    /// Put a record's data back without creating a node (Undo, paired with `restore_node`).
+    pub fn restore_record(&mut self, r: Record) {
+        self.records.insert(r.id.clone(), r);
+    }
+
+    /// Every node, in id order.
+    pub fn nodes(&self) -> impl Iterator<Item = &Node> {
+        self.nodes.values()
+    }
+
     pub fn record(&self, r: &RecordId) -> Option<&Record> {
         self.records.get(r)
     }
@@ -327,5 +358,56 @@ mod tests {
         g.set_answer(&n, None);
         assert_eq!(g.node(&n).unwrap().answer, None);
         g.set_answer(&NodeId("missing".into()), None);
+    }
+
+    #[test]
+    fn restore_node_undoes_a_merge() {
+        let mut g = Graph::default();
+        let a = g.insert_record(rec("a"));
+        let b = g.insert_record(rec("b"));
+        let before = g.clone();
+        let (na, nb) = (g.node(&a).unwrap().clone(), g.node(&b).unwrap().clone());
+        g.merge(&[a, b]);
+        g.restore_node(na);
+        g.restore_node(nb);
+        assert_eq!(g, before);
+    }
+
+    #[test]
+    fn remove_node_drops_only_its_own_mappings() {
+        let mut g = Graph::default();
+        let a = g.insert_record(rec("a"));
+        let b = g.insert_record(rec("b"));
+        g.remove_node(&a);
+        assert!(g.node(&a).is_none());
+        assert_eq!(g.node_of(&RecordId("a".into())), None);
+        assert_eq!(g.node_of(&RecordId("b".into())), Some(&b));
+        // The record's data stays.
+        assert!(g.record(&RecordId("a".into())).is_some());
+        g.remove_node(&NodeId("missing".into()));
+    }
+
+    #[test]
+    fn restore_record_and_node_undo_a_removal() {
+        let mut g = Graph::default();
+        let a = g.insert_record(rec("a"));
+        let before = g.clone();
+        let (r, n) = (
+            g.record(&RecordId("a".into())).unwrap().clone(),
+            g.node(&a).unwrap().clone(),
+        );
+        g.remove_record(&r.id);
+        g.restore_record(r);
+        g.restore_node(n);
+        assert_eq!(g, before);
+    }
+
+    #[test]
+    fn nodes_iterates_in_id_order() {
+        let mut g = Graph::default();
+        let a = g.insert_record(rec("a"));
+        let b = g.insert_record(rec("b"));
+        let ids: Vec<NodeId> = g.nodes().map(|n| n.id.clone()).collect();
+        assert_eq!(ids, vec![a, b]);
     }
 }

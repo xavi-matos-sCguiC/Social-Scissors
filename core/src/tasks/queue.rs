@@ -7,7 +7,7 @@ use super::types::{
 use crate::config::{RETRY_BASE_SECS, RETRY_MAX_ATTEMPTS};
 use crate::decisions::DecisionId;
 use crate::graph::Graph;
-use crate::model::DeviceId;
+use crate::model::{DeviceId, RecordId};
 use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -350,6 +350,33 @@ impl Queue {
         }
     }
 
+    /// A re-read confirmed the record is gone: its unfinished removal tasks
+    /// (the same kinds `NotFound` completes) become `Done`. Returns how many.
+    pub fn mark_verified(&mut self, r: &RecordId) -> usize {
+        let mut n = 0;
+        for t in &mut self.tasks {
+            let removes = match &t.kind {
+                TaskKind::DeleteContact { record, .. }
+                | TaskKind::LinkOut { record, .. }
+                | TaskKind::DeleteTelegramContact { record }
+                | TaskKind::ManualContactRemoval { record, .. } => record == r,
+                _ => false,
+            };
+            let open = matches!(
+                t.state,
+                TaskState::Pending
+                    | TaskState::RetryAt { .. }
+                    | TaskState::Waiting(_)
+                    | TaskState::Opened
+            );
+            if removes && open {
+                t.state = TaskState::Done;
+                n += 1;
+            }
+        }
+        n
+    }
+
     pub fn pending_count(&self) -> usize {
         self.tasks
             .iter()
@@ -374,7 +401,7 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{AccountRef, Network, RecordId};
+    use crate::model::{AccountRef, Network};
 
     struct Always(Precondition);
     impl PreconditionCheck for Always {
@@ -731,5 +758,26 @@ mod tests {
         assert_eq!(q.due_retries(Timestamp(0)), vec![ids[0].clone()]);
         claim(&mut q, &ids[0]);
         assert_eq!(state(&q, &ids[0]), TaskState::Running { attempt: 3 });
+    }
+
+    #[test]
+    fn mark_verified_completes_open_removals_of_that_record_only() {
+        let mut q = queue_with_dana_cut();
+        // r1 link-out opened, r0 delete waiting for a retry; r2 belongs to someone else.
+        q.mark_opened(&task_id(&dana_decision(), 1)).unwrap();
+        q.tasks[0].state = TaskState::RetryAt {
+            attempt: 1,
+            at: now(),
+        };
+        assert_eq!(q.mark_verified(&rid("r0")), 1);
+        assert_eq!(q.mark_verified(&rid("r1")), 1);
+        assert_eq!(q.tasks[0].state, TaskState::Done);
+        assert_eq!(q.tasks[1].state, TaskState::Done);
+        assert_eq!(q.tasks[2].state, TaskState::Pending);
+        // Already done: nothing more to mark.
+        assert_eq!(q.mark_verified(&rid("r0")), 0);
+        // Running tasks are left to finish on their own.
+        q.tasks[2].state = TaskState::Running { attempt: 1 };
+        assert_eq!(q.mark_verified(&rid("r2")), 0);
     }
 }
