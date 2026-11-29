@@ -1,5 +1,6 @@
-use super::types::Decision;
+use super::types::{Decision, DecisionId};
 use crate::deck::cards::CardRef;
+use std::collections::BTreeSet;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -15,6 +16,8 @@ pub enum LogError {
     Store(#[from] StoreError),
     #[error("decision log entry {index} is corrupt")]
     Corrupt { index: usize },
+    #[error("decision {0:?} is already in the log")]
+    DuplicateId(DecisionId),
 }
 
 pub trait LogStore {
@@ -45,6 +48,7 @@ impl LogStore for MemoryLogStore {
 pub struct DecisionLog<S: LogStore> {
     store: S,
     decisions: Vec<Decision>,
+    ids: BTreeSet<DecisionId>,
 }
 
 impl<S: LogStore> DecisionLog<S> {
@@ -55,14 +59,24 @@ impl<S: LogStore> DecisionLog<S> {
                 serde_json::from_slice(bytes).map_err(|_| LogError::Corrupt { index })?;
             decisions.push(d);
         }
-        Ok(Self { store, decisions })
+        let ids = decisions.iter().map(|d| d.id.clone()).collect();
+        Ok(Self {
+            store,
+            decisions,
+            ids,
+        })
     }
 
     /// Durably stores the decision first; memory changes only after success.
+    /// An id already in the log is rejected without touching the store.
     pub fn append(&mut self, d: Decision) -> Result<(), LogError> {
+        if self.ids.contains(&d.id) {
+            return Err(LogError::DuplicateId(d.id));
+        }
         let bytes = serde_json::to_vec(&d)
             .map_err(|e| StoreError::Write(format!("could not encode decision: {e}")))?;
         self.store.append_durable(&bytes)?;
+        self.ids.insert(d.id.clone());
         self.decisions.push(d);
         Ok(())
     }
@@ -189,5 +203,17 @@ mod tests {
         assert_eq!(a.0.len(), 32);
         assert!(a.0.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn duplicate_id_is_rejected_and_not_stored() {
+        let mut log = DecisionLog::open(MemoryLogStore::default()).unwrap();
+        log.append(dec("d1", keep())).unwrap();
+        assert!(matches!(
+            log.append(dec("d1", cut())),
+            Err(LogError::DuplicateId(id)) if id == DecisionId("d1".into())
+        ));
+        assert_eq!(log.decisions().len(), 1);
+        assert_eq!(log.into_store().entries.len(), 1);
     }
 }

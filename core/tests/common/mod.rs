@@ -3,6 +3,9 @@
 
 use std::collections::BTreeSet;
 
+use rand::{RngCore, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
 use scissors_core::decisions::{Action, DecisionLog, MemoryLogStore};
 use scissors_core::deck::cards::{classify_node, Card, CardKind};
 use scissors_core::graph::Graph;
@@ -117,12 +120,22 @@ pub fn demo_graph() -> Graph {
     g
 }
 
+pub const BATCH_SEED: u64 = 42;
+pub const ID_SEED: u64 = 1_000;
+
 pub fn demo_session_with(store: MemoryLogStore) -> Session<MemoryLogStore> {
+    demo_session_with_ids(store, Box::new(ChaCha8Rng::seed_from_u64(ID_SEED)))
+}
+pub fn demo_session_with_ids(
+    store: MemoryLogStore,
+    ids: Box<dyn RngCore + Send>,
+) -> Session<MemoryLogStore> {
     Session::new(
         demo_graph(),
         DecisionLog::open(store).unwrap(),
         DeviceId("iphone".into()),
-        42,
+        BATCH_SEED,
+        ids,
         COUNTRY.into(),
     )
 }

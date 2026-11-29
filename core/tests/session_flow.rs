@@ -8,6 +8,12 @@ use scissors_core::model::{FrequencyAnswer, RecordId};
 use scissors_core::tasks::{TaskKind, TaskState};
 use scissors_core::{DecideOutcome, SessionError};
 
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+use scissors_core::decisions::{Decision, DecisionId, MemoryLogStore};
+use scissors_core::deck::cards::card_ref;
+use scissors_core::model::DeviceId;
+
 #[test]
 fn batch_decide_process_undo() {
     let mut s = demo_session();
@@ -324,4 +330,96 @@ fn labels_come_from_the_deck() {
     let s = demo_session();
     let c = card_named(&s, "Greg Hollis");
     assert_eq!(s.labels(&c).left, "Cut");
+}
+
+// ---- Fix round 1 ----
+
+#[test]
+fn undo_after_reopen_is_refused() {
+    // A SamePerson decision from an earlier launch: its graph snapshot is gone.
+    let probe = demo_session();
+    let m = merge_card(&mut { probe });
+    let d = Decision {
+        id: DecisionId("earlier".into()),
+        card: card_ref(&m),
+        action: Action::SamePerson(MergeResolution::SoftLink),
+        at: now(),
+        device: DeviceId("iphone".into()),
+        undoes: None,
+    };
+    let store = MemoryLogStore {
+        entries: vec![serde_json::to_vec(&d).unwrap()],
+        fail_next: false,
+    };
+    let mut s = demo_session_with(store);
+    let before = s.graph().clone();
+    assert!(matches!(
+        s.undo_last(now()),
+        Err(SessionError::CannotUndoAfterRestart)
+    ));
+    assert_eq!(s.log().decisions().len(), 1);
+    assert_eq!(s.graph(), &before);
+}
+
+#[test]
+fn undo_after_reopen_still_works_without_graph_effect() {
+    let probe = demo_session();
+    let greg = card_named(&probe, "Greg Hollis");
+    let d = Decision {
+        id: DecisionId("earlier".into()),
+        card: card_ref(&greg),
+        action: cut(),
+        at: now(),
+        device: DeviceId("iphone".into()),
+        undoes: None,
+    };
+    let store = MemoryLogStore {
+        entries: vec![serde_json::to_vec(&d).unwrap()],
+        fail_next: false,
+    };
+    let mut s = demo_session_with(store);
+    s.undo_last(now()).unwrap();
+    assert_eq!(s.log().decisions().len(), 2);
+}
+
+#[test]
+fn decision_ids_come_from_the_id_source_not_the_batch_seed() {
+    let mut a = demo_session_with_ids(
+        MemoryLogStore::default(),
+        Box::new(ChaCha8Rng::seed_from_u64(7)),
+    );
+    let mut b = demo_session_with_ids(
+        MemoryLogStore::default(),
+        Box::new(ChaCha8Rng::seed_from_u64(8)),
+    );
+    // Same batch seed: identical batches.
+    assert_eq!(a.next_batch(now()), b.next_batch(now()));
+    let c = card_named(&a, "Greg Hollis");
+    a.decide(&c, cut(), now()).unwrap();
+    b.decide(&c, cut(), now()).unwrap();
+    let expected = DecisionId::new_id(&mut ChaCha8Rng::seed_from_u64(7));
+    assert_eq!(a.log().decisions()[0].id, expected);
+    assert_ne!(a.log().decisions()[0].id, b.log().decisions()[0].id);
+}
+
+#[test]
+fn absorb_os_joined_merges_nodes() {
+    let mut s = demo_session();
+    let sam = RecordId("contacts:sam".into());
+    let nameless = RecordId("contacts:nameless".into());
+    assert_ne!(s.graph().node_of(&sam), s.graph().node_of(&nameless));
+    s.absorb(Reconciliation {
+        added: vec![],
+        updated: vec![],
+        verified_cuts: vec![],
+        cards: vec![],
+        os_joined: vec![vec![
+            sam.clone(),
+            nameless.clone(),
+            RecordId("contacts:unknown".into()),
+        ]],
+    });
+    let n = s.graph().node_of(&sam).unwrap().clone();
+    assert_eq!(s.graph().node_of(&nameless), Some(&n));
+    assert_eq!(s.graph().records_of(&n).len(), 2);
 }
