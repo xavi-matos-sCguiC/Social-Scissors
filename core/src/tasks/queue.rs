@@ -382,12 +382,16 @@ impl Queue {
     /// After a restart, anything left running or claimed is re-checked on the next claim.
     /// A report left running may already have been sent and can't be checked,
     /// so it is never resent automatically (§11.2): it becomes "Sent, not confirmed".
+    /// A task of an undone decision left running may or may not have taken
+    /// effect, so it waits for its re-check (`RecheckAfterUndo`) and never runs.
     pub fn recover_after_restart(&mut self) {
-        for t in &mut self.tasks {
+        let undone: Vec<bool> = self.tasks.iter().map(|t| self.is_undone(t)).collect();
+        for (t, undone) in self.tasks.iter_mut().zip(undone) {
             match t.state {
                 TaskState::Running { .. } if matches!(t.kind, TaskKind::ApiReport { .. }) => {
                     t.state = TaskState::SentUnconfirmed
                 }
+                TaskState::Running { .. } if undone => t.state = TaskState::RecheckAfterUndo,
                 TaskState::Running { attempt } => {
                     t.state = TaskState::RetryAt {
                         attempt,
@@ -456,10 +460,18 @@ impl Queue {
 
     /// A re-read confirmed the record is gone: its unfinished removal tasks
     /// (the same kinds `NotFound` completes) become `Done`. Returns how many.
+    /// For an undone decision the removal did happen, so it is reversed: the
+    /// task becomes `Done` and its restore is queued.
     pub fn mark_verified(&mut self, r: &RecordId) -> usize {
         let mut n = 0;
-        for t in &mut self.tasks {
+        let mut reverse: Vec<(DecisionId, TaskKind)> = vec![];
+        let undone: Vec<bool> = self.tasks.iter().map(|t| self.is_undone(t)).collect();
+        for (t, undone) in self.tasks.iter_mut().zip(undone) {
             let removes = match &t.kind {
+                TaskKind::LinkOut {
+                    action: LinkOutAction::Refollow,
+                    ..
+                } => false,
                 TaskKind::DeleteContact { record, .. }
                 | TaskKind::LinkOut { record, .. }
                 | TaskKind::DeleteTelegramContact { record }
@@ -473,12 +485,28 @@ impl Queue {
                     | TaskState::Waiting(_)
                     | TaskState::Opened
             );
+            let open = open || (undone && t.state == TaskState::RecheckAfterUndo);
             if removes && open {
                 t.state = TaskState::Done;
                 n += 1;
+                if undone {
+                    reverse.push((t.decision.clone(), t.kind.clone()));
+                }
             }
         }
+        for (d, kind) in reverse {
+            self.queue_compensations(&d, &[kind]);
+        }
         n
+    }
+
+    /// True while a restore of the record, queued by an undo, is unsettled.
+    pub fn is_restoring(&self, r: &RecordId) -> bool {
+        self.tasks.iter().any(|t| {
+            self.compensations.contains(&t.id)
+                && !t.state.is_settled()
+                && matches!(&t.kind, TaskKind::RestoreContact { record } if record == r)
+        })
     }
 
     pub fn pending_count(&self) -> usize {

@@ -661,7 +661,11 @@ impl<S: LogStore> Session<S> {
         }
         for id in r.verified_cuts {
             self.queue.mark_verified(&id);
-            self.graph.remove_record(&id);
+            // An undone cut that had already run is being restored: the
+            // person stays in the graph.
+            if !self.queue.is_restoring(&id) {
+                self.graph.remove_record(&id);
+            }
         }
     }
 }
