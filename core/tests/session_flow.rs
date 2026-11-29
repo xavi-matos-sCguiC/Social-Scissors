@@ -1075,3 +1075,28 @@ fn undo_whose_log_write_fails_changes_nothing_and_can_be_retried() {
     assert_eq!(s.graph(), &before);
     assert_eq!(s.log().decisions().len(), 2);
 }
+
+#[test]
+fn undone_delete_running_at_restart_then_verified_gone_is_restored() {
+    let (mut s, id) = cut_greg_undo_while_running();
+    s.queue().recover_after_restart();
+    assert_eq!(
+        s.queue().tasks().iter().find(|t| t.id == id).unwrap().state,
+        TaskState::RecheckAfterUndo
+    );
+    let gid = RecordId("contacts:greg".into());
+    // The re-read finds Greg gone: the delete did happen before the kill.
+    s.absorb(Reconciliation {
+        added: vec![],
+        updated: vec![],
+        verified_cuts: vec![gid.clone()],
+        cards: vec![],
+        os_joined: vec![],
+    });
+    assert!(s.queue().tasks().iter().any(|t| matches!(
+        &t.kind,
+        TaskKind::RestoreContact { record } if *record == gid
+    ) && t.state == TaskState::Pending));
+    // Greg stays in the graph while his restore is queued.
+    assert!(s.graph().record(&gid).is_some());
+}
