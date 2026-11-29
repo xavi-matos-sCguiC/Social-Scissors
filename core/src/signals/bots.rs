@@ -39,6 +39,10 @@ fn name_of(r: &Record) -> Option<String> {
 }
 
 fn impersonated(g: &Graph, r: &Record) -> Option<RecordId> {
+    // A platform's default silhouette is shared by everyone who never set a photo.
+    if r.default_avatar {
+        return None;
+    }
     let photo = r.photo_hash?;
     let created = r.account_created?;
     let name = name_of(r)?;
@@ -47,7 +51,7 @@ fn impersonated(g: &Graph, r: &Record) -> Option<RecordId> {
         .filter(|o| o.id != r.id && !o.is_group)
         .filter(|o| matches!(o.source, Source::Network(_)))
         .filter(|o| g.node_of(&o.id) != Some(my_node))
-        .filter(|o| o.photo_hash == Some(photo))
+        .filter(|o| !o.default_avatar && o.photo_hash == Some(photo))
         .filter(|o| o.account_created.is_some_and(|t| t < created))
         .find(|o| name_of(o).is_some_and(|n| strsim::jaro_winkler(&name, &n) >= NAME_SIMILARITY))
         .map(|o| o.id.clone())
@@ -309,6 +313,29 @@ mod tests {
             t,
             "Possible impersonator: same name and photo as @ana.lucia, who you already follow. This account is 2 months old."
         );
+    }
+    #[test]
+    fn shared_default_silhouette_is_not_impersonation() {
+        let mut g = Graph::default();
+        for (id, days) in [("x:old", 3000), ("x:new", 400)] {
+            let mut r = blank(id, Source::Network(Network::X));
+            r.display_name = Some("John Smith".into());
+            r.photo_hash = Some(0xdead);
+            r.default_avatar = true;
+            r.account_created = Some(age_days(days));
+            r.mutuals = 4;
+            g.insert_record(r);
+        }
+        for id in ["x:old", "x:new"] {
+            let a = assess_bot(&g, &rid(id), now());
+            assert!(
+                !a.signals
+                    .iter()
+                    .any(|s| matches!(s, BotSignal::Impersonates { .. })),
+                "{id} flagged as impersonator"
+            );
+            assert!(!a.suspected, "{id} suspected");
+        }
     }
     #[test]
     fn age_and_plural_boundaries() {
