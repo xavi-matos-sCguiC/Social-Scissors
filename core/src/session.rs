@@ -19,9 +19,9 @@ use crate::graph::Graph;
 use crate::guards::{guard_for, BreakKind, Guard, GuardSession};
 use crate::integrity::Reconciliation;
 use crate::model::{Answer, DeviceId, Node, NodeId, Record, RecordId, Source};
-use crate::signals::duplicates::find_merge_suggestions;
+use crate::signals::duplicates::find_merge_suggestions_excluding;
 use crate::tasks::queue::Queue;
-use crate::tasks::tasks_for;
+use crate::tasks::{tasks_for, LinkOutAction, TaskKind};
 use crate::time::Timestamp;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -211,10 +211,44 @@ impl<S: LogStore> Session<S> {
                 kind: classify_node(&self.graph, &n.id, now),
             })
             .collect();
+        // People with a final decision, or with removals still queued, are not
+        // offered for a merge: the merged node would inherit their decision.
+        let mut decided: BTreeSet<NodeId> = latest
+            .iter()
+            .filter_map(|(r, d)| match r {
+                CardRef::Node(n) if !is_open(Some(d)) => Some(n.clone()),
+                _ => None,
+            })
+            .collect();
+        for t in self.queue.tasks() {
+            let removes = match &t.kind {
+                TaskKind::LinkOut {
+                    action: LinkOutAction::Refollow,
+                    ..
+                } => None,
+                TaskKind::DeleteContact { record, .. }
+                | TaskKind::LinkOut { record, .. }
+                | TaskKind::DeleteTelegramContact { record }
+                | TaskKind::ManualContactRemoval { record, .. }
+                | TaskKind::VerifyRemoval { record, .. } => Some(record),
+                _ => None,
+            };
+            if let Some(n) = removes
+                .filter(|_| !t.state.is_settled())
+                .and_then(|r| self.graph.node_of(r))
+            {
+                decided.insert(n.clone());
+            }
+        }
         candidates.extend(
-            find_merge_suggestions(&self.graph, &self.default_country, &dismissed)
-                .into_iter()
-                .map(Card::Merge),
+            find_merge_suggestions_excluding(
+                &self.graph,
+                &self.default_country,
+                &dismissed,
+                &decided,
+            )
+            .into_iter()
+            .map(Card::Merge),
         );
         candidates.extend(self.verifications.iter().cloned());
 

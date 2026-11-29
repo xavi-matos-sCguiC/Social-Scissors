@@ -110,10 +110,24 @@ pub fn find_merge_suggestions(
     default_country: &str,
     dismissed: &BTreeSet<Vec<NodeId>>,
 ) -> Vec<MergeSuggestion> {
+    find_merge_suggestions_excluding(g, default_country, dismissed, &BTreeSet::new())
+}
+
+/// Like `find_merge_suggestions`, but `excluded` nodes (people already
+/// decided on) take no part: a merge would hand their decision to the others.
+pub fn find_merge_suggestions_excluding(
+    g: &Graph,
+    default_country: &str,
+    dismissed: &BTreeSet<Vec<NodeId>>,
+    excluded: &BTreeSet<NodeId>,
+) -> Vec<MergeSuggestion> {
     // Gather per-node facts, skipping groups entirely.
     let mut infos: BTreeMap<NodeId, NodeInfo> = BTreeMap::new();
     for r in g.all_records().filter(|r| !r.is_group) {
         let Some(n) = g.node_of(&r.id) else { continue };
+        if excluded.contains(n) {
+            continue;
+        }
         let info = infos.entry(n.clone()).or_insert_with(|| NodeInfo {
             phones: BTreeSet::new(),
             emails: BTreeSet::new(),
@@ -556,6 +570,20 @@ mod tests {
             )),
             "Same mobile number in 3 of 4 · same photo in 3"
         );
+    }
+    #[test]
+    fn excluded_nodes_take_no_part() {
+        let g = rosa_three();
+        let a = g.node_of(&RecordId("a".into())).unwrap().clone();
+        let s = find_merge_suggestions_excluding(
+            &g,
+            "1",
+            &Default::default(),
+            &[a.clone()].into_iter().collect(),
+        );
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].nodes.len(), 2);
+        assert!(!s[0].nodes.contains(&a));
     }
     #[test]
     fn suggestions_sorted_and_deterministic() {

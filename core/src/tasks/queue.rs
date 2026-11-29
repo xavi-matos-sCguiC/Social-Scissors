@@ -73,14 +73,7 @@ pub struct Queue {
 }
 
 fn is_unfinished(s: &TaskState) -> bool {
-    !matches!(
-        s,
-        TaskState::Done
-            | TaskState::Cancelled
-            | TaskState::Skipped
-            | TaskState::SentUnconfirmed
-            | TaskState::CouldntFinish { .. }
-    )
+    !s.is_settled()
 }
 
 /// What reverses a task that finished, if anything does (§11.5).
