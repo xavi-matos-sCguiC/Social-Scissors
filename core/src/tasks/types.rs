@@ -100,16 +100,29 @@ pub enum WaitReason {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TaskState {
     Pending,
-    Claimed { device: DeviceId },
-    Running { attempt: u8 },
+    Claimed {
+        device: DeviceId,
+    },
+    Running {
+        attempt: u8,
+    },
     Done,
     Waiting(WaitReason),
-    RetryAt { attempt: u8, at: Timestamp },
-    CouldntFinish { reason: String },
+    RetryAt {
+        attempt: u8,
+        at: Timestamp,
+    },
+    CouldntFinish {
+        reason: String,
+    },
     Cancelled,
     Opened,
     Skipped,
     SentUnconfirmed,
+    /// The decision was undone while this task ran and its outcome is unknown:
+    /// the next claim re-reads the record and either queues the restore or
+    /// cancels. It never runs again.
+    RecheckAfterUndo,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

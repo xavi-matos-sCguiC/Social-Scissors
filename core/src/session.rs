@@ -412,6 +412,7 @@ impl<S: LogStore> Session<S> {
         if let Some(snap) = self.undo.remove(&last.id) {
             self.restore(snap);
         }
+        // Tasks still running are settled by the queue when they finish.
         self.queue.undo(&last.id, &self.graph);
         Ok(())
     }

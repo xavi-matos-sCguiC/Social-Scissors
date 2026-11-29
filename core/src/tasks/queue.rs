@@ -10,6 +10,7 @@ use crate::graph::Graph;
 use crate::model::{DeviceId, RecordId};
 use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Precondition {
@@ -28,6 +29,9 @@ pub enum ClaimOutcome {
     Run,
     AlreadyDone,
     StoppedForVerification,
+    /// The task's decision was undone and the re-check found nothing to
+    /// reverse: the task is cancelled without running.
+    Undone,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -44,6 +48,9 @@ pub enum QueueError {
 pub struct ProcessingPlan {
     pub background: Vec<TaskId>,
     pub user_serial: Vec<TaskId>,
+    /// Tasks of undone decisions whose outcome is unknown: claim each to
+    /// re-check it (it never runs).
+    pub recheck: Vec<TaskId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,6 +63,53 @@ pub struct UndoOutcome {
 pub struct Queue {
     tasks: Vec<Task>,
     processing: bool,
+    /// Decisions that were undone. Their original tasks never run again.
+    #[serde(default)]
+    undone: BTreeSet<DecisionId>,
+    /// Restore tasks queued by an undo. They share the undone decision's id
+    /// but are the undo's own work, so they run normally.
+    #[serde(default)]
+    compensations: BTreeSet<TaskId>,
+}
+
+/// What reverses a task that finished, if anything does (§11.5).
+fn compensation_for(kind: &TaskKind) -> Vec<(TaskKind, TaskMode)> {
+    match kind {
+        TaskKind::DeleteContact { record, .. } => vec![(
+            TaskKind::RestoreContact {
+                record: record.clone(),
+            },
+            TaskMode::Background,
+        )],
+        TaskKind::CombineContacts { records, .. } => records
+            .iter()
+            .map(|r| {
+                (
+                    TaskKind::RestoreContact { record: r.clone() },
+                    TaskMode::Background,
+                )
+            })
+            .collect(),
+        TaskKind::LinkOut {
+            record,
+            network,
+            action:
+                LinkOutAction::Unfollow
+                | LinkOutAction::Unfriend
+                | LinkOutAction::RemoveConnection
+                | LinkOutAction::RemoveFriend,
+            link,
+        } => vec![(
+            TaskKind::LinkOut {
+                record: record.clone(),
+                network: *network,
+                action: LinkOutAction::Refollow,
+                link: link.clone(),
+            },
+            TaskMode::NeedsUser,
+        )],
+        _ => vec![],
+    }
 }
 
 impl Queue {
@@ -65,6 +119,67 @@ impl Queue {
 
     fn find_mut(&mut self, id: &TaskId) -> Option<&mut Task> {
         self.tasks.iter_mut().find(|t| &t.id == id)
+    }
+
+    /// True for an original task of an undone decision (not one of the undo's restores).
+    fn is_undone(&self, t: &Task) -> bool {
+        self.undone.contains(&t.decision) && !self.compensations.contains(&t.id)
+    }
+
+    /// Queues the restores that reverse `done` tasks of an undone decision,
+    /// skipping any already queued. Returns the new tasks.
+    fn queue_compensations(&mut self, decision: &DecisionId, done: &[TaskKind]) -> Vec<Task> {
+        let restores: Vec<(TaskKind, TaskMode)> = done.iter().flat_map(compensation_for).collect();
+        let mut new_tasks: Vec<Task> = vec![];
+        let mut n = 0usize;
+        for (kind, mode) in restores {
+            // Skip restores already queued (a repeated undo after tasks settled).
+            let dup = |t: &Task| {
+                &t.decision == decision && t.kind == kind && t.state != TaskState::Cancelled
+            };
+            if self.tasks.iter().chain(new_tasks.iter()).any(dup) {
+                continue;
+            }
+            let mut id = task_id(decision, 1000 + n);
+            while self
+                .tasks
+                .iter()
+                .chain(new_tasks.iter())
+                .any(|t| t.id == id)
+            {
+                n += 1;
+                id = task_id(decision, 1000 + n);
+            }
+            n += 1;
+            new_tasks.push(Task {
+                id,
+                decision: decision.clone(),
+                kind,
+                mode,
+                state: TaskState::Pending,
+            });
+        }
+        self.compensations
+            .extend(new_tasks.iter().map(|t| t.id.clone()));
+        self.tasks.extend(new_tasks.iter().cloned());
+        new_tasks
+    }
+
+    /// Settles a task of an undone decision: finished work is reversed, work
+    /// that would be retried is cancelled, and an unknown outcome waits for a
+    /// re-check. It never goes back to Pending.
+    fn settle_undone(&mut self, id: &TaskId) {
+        let Some(t) = self.find_mut(id) else { return };
+        let (decision, kind) = (t.decision.clone(), t.kind.clone());
+        match t.state {
+            TaskState::Done => {
+                self.queue_compensations(&decision, &[kind]);
+            }
+            TaskState::Pending | TaskState::RetryAt { .. } | TaskState::Waiting(_) => {
+                t.state = TaskState::Cancelled
+            }
+            _ => {}
+        }
     }
 
     fn find_in(
@@ -103,6 +218,7 @@ impl Queue {
                 t.mode == TaskMode::NeedsUser
                     && matches!(t.state, TaskState::Pending | TaskState::Opened)
             }),
+            recheck: ids(&|t| t.state == TaskState::RecheckAfterUndo),
         }
     }
 
@@ -116,24 +232,43 @@ impl Queue {
         })
     }
 
+    /// Claims a task and checks its precondition. A task of an undone decision
+    /// never runs: the check only decides whether its effect happened (then
+    /// the restore is queued) or not (then it is cancelled).
     pub fn claim_and_check(
         &mut self,
         id: &TaskId,
         device: &DeviceId,
         pc: &dyn PreconditionCheck,
     ) -> Result<ClaimOutcome, QueueError> {
-        let task = self
-            .find_mut(id)
+        let idx = self
+            .tasks
+            .iter()
+            .position(|t| &t.id == id)
             .ok_or_else(|| QueueError::UnknownTask(id.clone()))?;
+        let undone = self.is_undone(&self.tasks[idx]);
+        let task = &mut self.tasks[idx];
         let prev = match task.state {
             TaskState::Pending | TaskState::Waiting(_) => 0,
             TaskState::RetryAt { attempt, .. } => attempt,
+            TaskState::RecheckAfterUndo if undone => 0,
             _ => return Err(QueueError::NotClaimable(id.clone())),
         };
         task.state = TaskState::Claimed {
             device: device.clone(),
         };
-        let (state, outcome) = match pc.check(task) {
+        let check = pc.check(task);
+        if undone {
+            if check == Precondition::AlreadyGone {
+                task.state = TaskState::Done;
+                let (decision, kind) = (task.decision.clone(), task.kind.clone());
+                self.queue_compensations(&decision, &[kind]);
+                return Ok(ClaimOutcome::AlreadyDone);
+            }
+            task.state = TaskState::Cancelled;
+            return Ok(ClaimOutcome::Undone);
+        }
+        let (state, outcome) = match check {
             Precondition::AlreadyGone => (TaskState::Done, ClaimOutcome::AlreadyDone),
             Precondition::Changed => (TaskState::Cancelled, ClaimOutcome::StoppedForVerification),
             Precondition::Ok => (
@@ -150,7 +285,19 @@ impl Queue {
     pub fn on_success(&mut self, id: &TaskId) -> Result<(), QueueError> {
         self.find_in(id, |s| matches!(s, TaskState::Running { .. }))?
             .state = TaskState::Done;
+        self.settle_if_undone(id);
         Ok(())
+    }
+
+    fn settle_if_undone(&mut self, id: &TaskId) {
+        if self
+            .tasks
+            .iter()
+            .find(|t| &t.id == id)
+            .is_some_and(|t| self.is_undone(t))
+        {
+            self.settle_undone(id);
+        }
     }
 
     pub fn on_error(
@@ -160,6 +307,11 @@ impl Queue {
         now: Timestamp,
         jitter: f64,
     ) -> Result<(), QueueError> {
+        let undone = self
+            .tasks
+            .iter()
+            .find(|t| &t.id == id)
+            .is_some_and(|t| self.is_undone(t));
         let task = self.find_in(id, |s| matches!(s, TaskState::Running { .. }))?;
         let TaskState::Running { attempt } = task.state else {
             unreachable!("find_in only allows Running")
@@ -194,11 +346,15 @@ impl Queue {
             },
             TaskError::UnknownOutcome => match task.kind {
                 TaskKind::ApiReport { .. } => TaskState::SentUnconfirmed,
+                _ if undone => TaskState::RecheckAfterUndo,
                 _ => TaskState::Pending,
             },
             TaskError::ChangedSinceDecision => TaskState::Cancelled,
             TaskError::PermissionDenied => TaskState::Waiting(WaitReason::Permission),
         };
+        if undone {
+            self.settle_undone(id);
+        }
         Ok(())
     }
 
@@ -269,9 +425,11 @@ impl Queue {
     }
 
     /// Cancels the decision's unfinished tasks and queues restore tasks for
-    /// finished ones. Running tasks are left alone and reported back.
+    /// finished ones. Running tasks are reported back and settled when they
+    /// finish: a success is reversed, anything else never runs again.
     pub fn undo(&mut self, decision: &DecisionId, _g: &Graph) -> UndoOutcome {
-        let mut restores: Vec<(TaskKind, TaskMode)> = vec![];
+        self.undone.insert(decision.clone());
+        let mut done: Vec<TaskKind> = vec![];
         let mut still_running = vec![];
         for t in self.tasks.iter_mut().filter(|t| &t.decision == decision) {
             match &t.state {
@@ -281,74 +439,11 @@ impl Queue {
                 | TaskState::Claimed { .. }
                 | TaskState::Opened => t.state = TaskState::Cancelled,
                 TaskState::Running { .. } => still_running.push(t.id.clone()),
-                TaskState::Done => match &t.kind {
-                    TaskKind::DeleteContact { record, .. } => restores.push((
-                        TaskKind::RestoreContact {
-                            record: record.clone(),
-                        },
-                        TaskMode::Background,
-                    )),
-                    TaskKind::CombineContacts { records, .. } => {
-                        for r in records {
-                            restores.push((
-                                TaskKind::RestoreContact { record: r.clone() },
-                                TaskMode::Background,
-                            ));
-                        }
-                    }
-                    TaskKind::LinkOut {
-                        record,
-                        network,
-                        action:
-                            LinkOutAction::Unfollow
-                            | LinkOutAction::Unfriend
-                            | LinkOutAction::RemoveConnection
-                            | LinkOutAction::RemoveFriend,
-                        link,
-                    } => restores.push((
-                        TaskKind::LinkOut {
-                            record: record.clone(),
-                            network: *network,
-                            action: LinkOutAction::Refollow,
-                            link: link.clone(),
-                        },
-                        TaskMode::NeedsUser,
-                    )),
-                    _ => {}
-                },
+                TaskState::Done => done.push(t.kind.clone()),
                 _ => {}
             }
         }
-        let mut new_tasks: Vec<Task> = vec![];
-        let mut n = 0usize;
-        for (kind, mode) in restores {
-            // Skip restores already queued (a repeated undo after tasks settled).
-            let dup = |t: &Task| {
-                &t.decision == decision && t.kind == kind && t.state != TaskState::Cancelled
-            };
-            if self.tasks.iter().chain(new_tasks.iter()).any(dup) {
-                continue;
-            }
-            let mut id = task_id(decision, 1000 + n);
-            while self
-                .tasks
-                .iter()
-                .chain(new_tasks.iter())
-                .any(|t| t.id == id)
-            {
-                n += 1;
-                id = task_id(decision, 1000 + n);
-            }
-            n += 1;
-            new_tasks.push(Task {
-                id,
-                decision: decision.clone(),
-                kind,
-                mode,
-                state: TaskState::Pending,
-            });
-        }
-        self.tasks.extend(new_tasks.iter().cloned());
+        let new_tasks = self.queue_compensations(decision, &done);
         UndoOutcome {
             new_tasks,
             still_running,
@@ -765,6 +860,84 @@ mod tests {
         assert_eq!(state(&q, &ids[0]), TaskState::Running { attempt: 3 });
     }
 
+    fn restores(q: &Queue) -> Vec<&Task> {
+        q.tasks()
+            .iter()
+            .filter(|t| matches!(t.kind, TaskKind::RestoreContact { .. }))
+            .collect()
+    }
+    #[test]
+    fn undo_while_running_then_success_queues_the_restore() {
+        let mut q = one_delete();
+        let id = first(&q);
+        claim(&mut q, &id);
+        let out = q.undo(&dana_decision(), &g_dana());
+        assert_eq!(out.still_running, vec![id.clone()]);
+        assert!(restores(&q).is_empty());
+        q.on_success(&id).unwrap();
+        assert_eq!(state(&q, &id), TaskState::Done);
+        let r = restores(&q);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].state, TaskState::Pending);
+        // The restore itself runs normally.
+        let rid = r[0].id.clone();
+        assert!(q.start_processing(&dev()).background.contains(&rid));
+        assert_eq!(
+            q.claim_and_check(&rid, &dev(), &Always(Precondition::Ok))
+                .unwrap(),
+            ClaimOutcome::Run
+        );
+    }
+    #[test]
+    fn undo_while_running_then_unknown_outcome_is_rechecked_never_rerun() {
+        for (pc, restored) in [(Precondition::AlreadyGone, true), (Precondition::Ok, false)] {
+            let mut q = one_delete();
+            let id = first(&q);
+            claim(&mut q, &id);
+            q.undo(&dana_decision(), &g_dana());
+            q.on_error(&id, TaskError::UnknownOutcome, now(), 0.0)
+                .unwrap();
+            assert_eq!(state(&q, &id), TaskState::RecheckAfterUndo);
+            let plan = q.start_processing(&dev());
+            assert!(!plan.background.contains(&id));
+            assert_eq!(plan.recheck, vec![id.clone()]);
+            assert!(q.due_retries(Timestamp(i64::MAX)).is_empty());
+            let out = q.claim_and_check(&id, &dev(), &Always(pc)).unwrap();
+            assert_ne!(out, ClaimOutcome::Run);
+            assert_eq!(restores(&q).len(), usize::from(restored), "{pc:?}");
+            let want = if restored {
+                TaskState::Done
+            } else {
+                TaskState::Cancelled
+            };
+            assert_eq!(state(&q, &id), want);
+            assert_eq!(q.pending_count(), usize::from(restored));
+        }
+    }
+    #[test]
+    fn undo_while_running_then_retryable_error_cancels() {
+        let mut q = one_delete();
+        let id = first(&q);
+        claim(&mut q, &id);
+        q.undo(&dana_decision(), &g_dana());
+        q.on_error(&id, TaskError::Transient, now(), 0.0).unwrap();
+        assert_eq!(state(&q, &id), TaskState::Cancelled);
+        assert!(restores(&q).is_empty());
+    }
+    #[test]
+    fn undone_task_left_running_at_restart_is_rechecked_not_run() {
+        let mut q = one_delete();
+        let id = first(&q);
+        claim(&mut q, &id);
+        q.undo(&dana_decision(), &g_dana());
+        q.recover_after_restart();
+        let out = q
+            .claim_and_check(&id, &dev(), &Always(Precondition::Ok))
+            .unwrap();
+        assert_eq!(out, ClaimOutcome::Undone);
+        assert_eq!(state(&q, &id), TaskState::Cancelled);
+        assert!(restores(&q).is_empty());
+    }
     #[test]
     fn running_report_is_never_resent_after_restart() {
         let mut q = one_api_report();
