@@ -402,6 +402,56 @@ fn decision_ids_come_from_the_id_source_not_the_batch_seed() {
     assert_ne!(a.log().decisions()[0].id, b.log().decisions()[0].id);
 }
 
+// ---- Final-review fixes ----
+
+#[test]
+fn cut_after_this_week_answer_is_guarded_on_the_same_card() {
+    let mut s = demo_session();
+    let u = unclear_card(&mut s);
+    s.decide(&u, answer(FrequencyAnswer::ThisWeek), now())
+        .unwrap();
+    // The app still holds the card it showed, with its old Unclear kind.
+    assert!(matches!(
+        s.decide(&u, cut(), now()).unwrap(),
+        DecideOutcome::NeedsConfirmation(scissors_core::guards::Guard::CutFamiliar { .. })
+    ));
+    assert_eq!(s.log().decisions().len(), 1);
+}
+
+#[test]
+fn guards_use_the_graph_not_the_card_kind() {
+    let mut s = demo_session();
+    let maya = node_named(&s, "Maya Chen");
+    let as_bot = Card::Node {
+        node: maya,
+        kind: CardKind::Bot,
+    };
+    assert!(matches!(
+        s.decide(&as_bot, cut(), now()).unwrap(),
+        DecideOutcome::NeedsConfirmation(scissors_core::guards::Guard::CutFamiliar { .. })
+    ));
+    let bot = node_named(&s, "crypto_gains_4u");
+    let as_stale = Card::Node {
+        node: bot,
+        kind: CardKind::Stale,
+    };
+    assert!(matches!(
+        s.decide(&as_stale, keep(), now()).unwrap(),
+        DecideOutcome::NeedsConfirmation(scissors_core::guards::Guard::KeepBot { .. })
+    ));
+    // An unclear node passed as Stale still needs its answer first.
+    let sam = node_named(&s, "Sam Ortiz");
+    let as_stale = Card::Node {
+        node: sam,
+        kind: CardKind::Stale,
+    };
+    assert_eq!(
+        s.decide(&as_stale, cut(), now()).unwrap(),
+        DecideOutcome::NeedsAnswerFirst
+    );
+    assert!(s.log().decisions().is_empty());
+}
+
 #[test]
 fn absorb_os_joined_merges_nodes() {
     let mut s = demo_session();

@@ -2,7 +2,7 @@
 
 use crate::config::BREAK_AFTER_MISTAKES;
 use crate::decisions::types::Action;
-use crate::deck::cards::{card_title, Card, CardKind};
+use crate::deck::cards::{card_title, classify_node, Card, CardKind};
 use crate::graph::Graph;
 use crate::signals::bots::{assess_bot, bot_reason_text};
 use crate::signals::freshness::{familiar_reason_text, freshness, Freshness};
@@ -33,11 +33,15 @@ pub struct GuardSession {
     mistakes: u8,
 }
 
+/// The guard (if any) for this swipe. For node cards the kind is re-derived
+/// from the graph at decide time, never taken from the card the caller holds:
+/// an answer or a merge since the card was drawn can make a node familiar or a bot.
 pub fn guard_for(card: &Card, action: &Action, g: &Graph, now: Timestamp) -> Option<Guard> {
-    let Card::Node { node, kind } = card else {
+    let Card::Node { node, .. } = card else {
         return None;
     };
-    match (kind, action) {
+    let kind = classify_node(g, node, now);
+    match (&kind, action) {
         (
             CardKind::Fresh,
             Action::Cut {
@@ -224,6 +228,34 @@ mod tests {
         .is_none());
         assert!(guard_for(&bot_card(), &cut(false), &g(), now()).is_none());
         assert!(guard_for(&bot_card(), &Action::Keep { confirmed: true }, &g(), now()).is_none());
+    }
+    #[test]
+    fn guard_ignores_the_kind_the_caller_passes() {
+        // A familiar node passed as Stale or Bot is still guarded on Cut.
+        for k in [CardKind::Stale, CardKind::Bot, CardKind::Unclear] {
+            assert!(
+                matches!(
+                    guard_for(&card("x:fresh", k.clone()), &cut(false), &g(), now()),
+                    Some(Guard::CutFamiliar { .. })
+                ),
+                "{k:?}"
+            );
+        }
+        // A bot passed as Stale or Fresh is still guarded on Keep.
+        for k in [CardKind::Stale, CardKind::Fresh] {
+            assert!(
+                matches!(
+                    guard_for(
+                        &card("x:bot", k.clone()),
+                        &Action::Keep { confirmed: false },
+                        &g(),
+                        now()
+                    ),
+                    Some(Guard::KeepBot { .. })
+                ),
+                "{k:?}"
+            );
+        }
     }
     #[test]
     fn guard_carries_title_and_reason() {
