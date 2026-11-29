@@ -1,7 +1,8 @@
 //! Expands a decision into the concrete tasks it needs.
 //!
 //! `KeepOneVersion`, `KeepBoth` and `Separate` (conflicting-edit verification
-//! actions) produce no tasks here: the session applies them directly.
+//! actions) have no graph or task effect in plan 1; conflict handling comes
+//! with plan 4.
 //! `LetGo`, `Later` and `Check` also produce none.
 
 use super::types::{LinkOutAction, Task, TaskId, TaskKind, TaskMode, TaskState};

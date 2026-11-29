@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rand::SeedableRng;
+use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use crate::config::FREQUENCY_REASK_DAYS;
@@ -37,6 +37,8 @@ pub enum SessionError {
     NothingToUndo,
     #[error("the card refers to people no longer in the graph")]
     UnknownCard,
+    #[error("this decision changed the graph before a restart and can't be undone now")]
+    CannotUndoAfterRestart,
 }
 
 /// What a decision's graph effect replaced: the previous value of every node
@@ -51,7 +53,10 @@ pub struct Session<S: LogStore> {
     graph: Graph,
     log: DecisionLog<S>,
     device: DeviceId,
+    /// Batch composition only.
     rng: ChaCha8Rng,
+    /// Decision ids only; the app passes OS entropy so ids never repeat across launches.
+    ids: Box<dyn RngCore + Send>,
     default_country: String,
     queue: Queue,
     guards: GuardSession,
@@ -64,6 +69,11 @@ pub struct Session<S: LogStore> {
 /// Later and Check hand the card back; it returns marked "Back from earlier".
 fn is_returning_action(a: &Action) -> bool {
     matches!(a, Action::Later | Action::Check)
+}
+
+/// Actions whose graph effect needs a `GraphUndo` snapshot to be reversed.
+fn has_graph_effect(a: &Action) -> bool {
+    matches!(a, Action::SamePerson(_) | Action::Answer(_) | Action::LetGo)
 }
 
 /// Still to be swiped: undecided, returning, or only answered so far.
@@ -95,6 +105,7 @@ impl<S: LogStore> Session<S> {
         log: DecisionLog<S>,
         device: DeviceId,
         seed: u64,
+        ids: Box<dyn RngCore + Send>,
         default_country: String,
     ) -> Self {
         Self {
@@ -102,6 +113,7 @@ impl<S: LogStore> Session<S> {
             log,
             device,
             rng: ChaCha8Rng::seed_from_u64(seed),
+            ids,
             default_country,
             queue: Queue::new(),
             guards: GuardSession::default(),
@@ -343,7 +355,7 @@ impl<S: LogStore> Session<S> {
 
         // 3. The durable log write comes before any other change.
         let d = Decision {
-            id: DecisionId::new_id(&mut self.rng),
+            id: DecisionId::new_id(&mut self.ids),
             card: card_ref(c),
             action: a,
             at: now,
@@ -383,8 +395,12 @@ impl<S: LogStore> Session<S> {
             .find(|d| d.undoes.is_none() && !undone.contains(&d.id))
             .cloned()
             .ok_or(SessionError::NothingToUndo)?;
+        // Snapshots live in memory: without one, the graph effect can't be reversed.
+        if has_graph_effect(&last.action) && !self.undo.contains_key(&last.id) {
+            return Err(SessionError::CannotUndoAfterRestart);
+        }
         let u = Decision {
-            id: DecisionId::new_id(&mut self.rng),
+            id: DecisionId::new_id(&mut self.ids),
             card: last.card.clone(),
             // Ignored on replay because `undoes` is set.
             action: last.action.clone(),
@@ -405,8 +421,8 @@ impl<S: LogStore> Session<S> {
     }
 
     /// Takes in a source re-read: adds and updates go into the graph, new
-    /// verification cards wait for the pool, and verified cuts are finished
-    /// and removed. Disappeared-but-undecided records stay until Let go.
+    /// verification cards wait for the pool, OS-joined records merge into one
+    /// node, and verified cuts are finished and removed. Disappeared-but-undecided records stay until Let go.
     pub fn absorb(&mut self, r: Reconciliation) {
         for rec in r.added {
             self.graph.insert_record(rec);
@@ -418,6 +434,20 @@ impl<S: LogStore> Session<S> {
             let key = card_ref(&c);
             if !self.verifications.iter().any(|v| card_ref(v) == key) {
                 self.verifications.push(c);
+            }
+        }
+        // OS-joined contacts (§6.7) are one person: their nodes join.
+        for group in r.os_joined {
+            let mut nodes: Vec<NodeId> = vec![];
+            for rid in &group {
+                if let Some(n) = self.graph.node_of(rid) {
+                    if !nodes.contains(n) {
+                        nodes.push(n.clone());
+                    }
+                }
+            }
+            if nodes.len() >= 2 {
+                self.graph.merge(&nodes);
             }
         }
         for id in r.verified_cuts {
