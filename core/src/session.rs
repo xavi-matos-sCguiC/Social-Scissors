@@ -16,7 +16,7 @@ use crate::deck::labels::{labels, DirectionLabels};
 use crate::graph::Graph;
 use crate::guards::{guard_for, BreakKind, Guard, GuardSession};
 use crate::integrity::Reconciliation;
-use crate::model::{DeviceId, Node, NodeId, Record, RecordId, Source};
+use crate::model::{Answer, DeviceId, Node, NodeId, Record, RecordId, Source};
 use crate::signals::duplicates::find_merge_suggestions;
 use crate::tasks::queue::Queue;
 use crate::tasks::tasks_for;
@@ -39,6 +39,10 @@ pub enum SessionError {
     UnknownCard,
     #[error("this decision changed the graph before a restart and can't be undone now")]
     CannotUndoAfterRestart,
+    /// A source re-read changed the graph after this decision; restoring its
+    /// snapshot would clobber that change.
+    #[error("the people involved changed since this decision, so it can't be undone here")]
+    CannotUndoGraphChanged,
 }
 
 /// What a decision's graph effect replaced: the previous value of every node
@@ -47,6 +51,22 @@ pub enum SessionError {
 struct GraphUndo {
     nodes: Vec<(NodeId, Option<Node>)>,
     records: Vec<(RecordId, Option<Record>)>,
+}
+
+/// How to reverse a decision's graph effect.
+#[derive(Debug, Clone)]
+enum UndoInfo {
+    /// An answer only touches one field: put the previous value back, on
+    /// whichever node now holds the person, leaving the rest of the graph alone.
+    Answer {
+        node: NodeId,
+        records: Vec<RecordId>,
+        set: Answer,
+        prev: Option<Answer>,
+    },
+    /// A structural change (merge, let go). Its snapshot is valid only while
+    /// the graph is still at `generation`.
+    Structural { snap: GraphUndo, generation: u64 },
 }
 
 pub struct Session<S: LogStore> {
@@ -63,7 +83,11 @@ pub struct Session<S: LogStore> {
     history: CalibrationHistory,
     /// Verification cards from reconciliation, kept until decided.
     verifications: Vec<Card>,
-    undo: BTreeMap<DecisionId, GraphUndo>,
+    undo: BTreeMap<DecisionId, UndoInfo>,
+    /// Bumped by every source re-read that changes the graph (`absorb`).
+    /// Decisions can't change the graph between a decision and its undo,
+    /// because undo is last-in first-out.
+    generation: u64,
 }
 
 /// Later and Check hand the card back; it returns marked "Back from earlier".
@@ -120,6 +144,7 @@ impl<S: LogStore> Session<S> {
             history: CalibrationHistory::default(),
             verifications: vec![],
             undo: BTreeMap::new(),
+            generation: 0,
         }
     }
 
@@ -236,7 +261,31 @@ impl<S: LogStore> Session<S> {
         }
     }
 
-    fn restore(&mut self, u: GraphUndo) {
+    fn restore(&mut self, u: UndoInfo) {
+        match u {
+            UndoInfo::Structural { snap, .. } => self.restore_snapshot(snap),
+            UndoInfo::Answer {
+                node,
+                records,
+                set,
+                prev,
+            } => {
+                let holder = if self.graph.node(&node).is_some() {
+                    Some(node)
+                } else {
+                    records.iter().find_map(|r| self.graph.node_of(r)).cloned()
+                };
+                if let Some(h) = holder {
+                    // Only if the node still carries this decision's answer.
+                    if self.graph.node(&h).and_then(|n| n.answer.as_ref()) == Some(&set) {
+                        self.graph.set_answer(&h, prev);
+                    }
+                }
+            }
+        }
+    }
+
+    fn restore_snapshot(&mut self, u: GraphUndo) {
         for (_, r) in u.records {
             if let Some(r) = r {
                 self.graph.restore_record(r);
@@ -255,7 +304,11 @@ impl<S: LogStore> Session<S> {
     }
 
     /// Applies a recorded decision's graph effect and returns what it replaced.
-    fn apply_graph_effect(&mut self, c: &Card, a: &Action, now: Timestamp) -> Option<GraphUndo> {
+    fn apply_graph_effect(&mut self, c: &Card, a: &Action, now: Timestamp) -> Option<UndoInfo> {
+        let structural = |snap| UndoInfo::Structural {
+            snap,
+            generation: self.generation,
+        };
         match (c, a) {
             (Card::Merge(m), Action::SamePerson(res)) => {
                 let nodes: Vec<NodeId> = m
@@ -293,10 +346,16 @@ impl<S: LogStore> Session<S> {
                         }
                     }
                 }
-                Some(undo)
+                Some(structural(undo))
             }
             (Card::Node { node, .. }, Action::Answer(ans)) => {
-                let undo = self.snapshot(std::slice::from_ref(node), &[]);
+                let n = self.graph.node(node)?;
+                let undo = UndoInfo::Answer {
+                    node: node.clone(),
+                    records: n.records.clone(),
+                    set: ans.clone(),
+                    prev: n.answer.clone(),
+                };
                 self.graph.set_answer(node, Some(ans.clone()));
                 Some(undo)
             }
@@ -316,7 +375,7 @@ impl<S: LogStore> Session<S> {
                 for r in records {
                     self.graph.remove_record(r);
                 }
-                Some(undo)
+                Some(structural(undo))
             }
             _ => None,
         }
@@ -399,6 +458,11 @@ impl<S: LogStore> Session<S> {
         if has_graph_effect(&last.action) && !self.undo.contains_key(&last.id) {
             return Err(SessionError::CannotUndoAfterRestart);
         }
+        if let Some(UndoInfo::Structural { generation, .. }) = self.undo.get(&last.id) {
+            if *generation != self.generation {
+                return Err(SessionError::CannotUndoGraphChanged);
+            }
+        }
         let u = Decision {
             id: DecisionId::new_id(&mut self.ids),
             card: last.card.clone(),
@@ -425,6 +489,13 @@ impl<S: LogStore> Session<S> {
     /// verification cards wait for the pool, OS-joined records merge into one
     /// node, and verified cuts are finished and removed. Disappeared-but-undecided records stay until Let go.
     pub fn absorb(&mut self, r: Reconciliation) {
+        if !(r.added.is_empty()
+            && r.updated.is_empty()
+            && r.os_joined.is_empty()
+            && r.verified_cuts.is_empty())
+        {
+            self.generation += 1;
+        }
         for rec in r.added {
             self.graph.insert_record(rec);
         }

@@ -605,3 +605,104 @@ fn absorb_os_joined_merges_nodes() {
     assert_eq!(s.graph().node_of(&nameless), Some(&n));
     assert_eq!(s.graph().records_of(&n).len(), 2);
 }
+
+/// Every record a node lists maps back to it, and every mapped record is listed.
+fn assert_graph_consistent(s: &scissors_core::Session<MemoryLogStore>) {
+    let g = s.graph();
+    for n in g.nodes() {
+        for r in &n.records {
+            assert_eq!(g.node_of(r), Some(&n.id), "{r:?} listed by {:?}", n.id);
+        }
+    }
+    for r in g.all_records() {
+        if let Some(n) = g.node_of(&r.id) {
+            let listed = g.node(n).is_some_and(|n| n.records.contains(&r.id));
+            assert!(listed, "{:?} indexed to {n:?} but not listed", r.id);
+        }
+    }
+}
+
+fn os_join(a: &str, b: &str) -> Reconciliation {
+    Reconciliation {
+        added: vec![],
+        updated: vec![],
+        verified_cuts: vec![],
+        cards: vec![],
+        os_joined: vec![vec![RecordId(a.into()), RecordId(b.into())]],
+    }
+}
+
+#[test]
+fn undo_answer_after_os_join_keeps_the_joined_record() {
+    let mut s = demo_session();
+    let u = unclear_card(&mut s);
+    s.decide(&u, answer(FrequencyAnswer::Rarely), now())
+        .unwrap();
+    s.absorb(os_join("contacts:sam", "contacts:nameless"));
+    s.undo_last(now()).unwrap();
+    assert_graph_consistent(&s);
+    let sam = s
+        .graph()
+        .node_of(&RecordId("contacts:sam".into()))
+        .unwrap()
+        .clone();
+    let node = s.graph().node(&sam).unwrap();
+    assert_eq!(node.records.len(), 2);
+    assert!(node.answer.is_none());
+}
+
+#[test]
+fn undo_merge_after_graph_change_is_refused() {
+    let mut s = demo_session();
+    let m = merge_card(&mut s);
+    s.decide(&m, Action::SamePerson(MergeResolution::SoftLink), now())
+        .unwrap();
+    s.absorb(os_join("contacts:sam", "contacts:nameless"));
+    let before = s.graph().clone();
+    assert!(matches!(
+        s.undo_last(now()),
+        Err(SessionError::CannotUndoGraphChanged)
+    ));
+    assert_eq!(s.log().decisions().len(), 1);
+    assert_eq!(s.graph(), &before);
+}
+
+#[test]
+fn undo_let_go_after_graph_change_is_refused() {
+    let mut s = demo_session();
+    let v = disappeared("contacts:maya", now());
+    s.absorb(cards_only(vec![v.clone()]));
+    s.decide(&v, Action::LetGo, now()).unwrap();
+    // The record is re-read again before the undo.
+    let maya = person(
+        "contacts:maya",
+        scissors_core::model::Source::Contacts(phone_account()),
+        Some("Maya Chen"),
+    );
+    s.absorb(Reconciliation {
+        added: vec![maya],
+        updated: vec![],
+        verified_cuts: vec![],
+        cards: vec![],
+        os_joined: vec![],
+    });
+    let before = s.graph().clone();
+    assert!(matches!(
+        s.undo_last(now()),
+        Err(SessionError::CannotUndoGraphChanged)
+    ));
+    assert_eq!(s.graph(), &before);
+    assert_graph_consistent(&s);
+}
+
+#[test]
+fn undo_merge_still_works_when_only_cards_arrived() {
+    let mut s = demo_session();
+    let before = s.graph().clone();
+    let m = merge_card(&mut s);
+    s.decide(&m, Action::SamePerson(MergeResolution::SoftLink), now())
+        .unwrap();
+    s.absorb(cards_only(vec![disappeared("contacts:maya", now())]));
+    s.undo_last(now()).unwrap();
+    assert_eq!(s.graph(), &before);
+}
