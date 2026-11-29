@@ -220,9 +220,14 @@ impl Queue {
     }
 
     /// After a restart, anything left running or claimed is re-checked on the next claim.
+    /// A report left running may already have been sent and can't be checked,
+    /// so it is never resent automatically (§11.2): it becomes "Sent, not confirmed".
     pub fn recover_after_restart(&mut self) {
         for t in &mut self.tasks {
             match t.state {
+                TaskState::Running { .. } if matches!(t.kind, TaskKind::ApiReport { .. }) => {
+                    t.state = TaskState::SentUnconfirmed
+                }
                 TaskState::Running { attempt } => {
                     t.state = TaskState::RetryAt {
                         attempt,
@@ -758,6 +763,20 @@ mod tests {
         assert_eq!(q.due_retries(Timestamp(0)), vec![ids[0].clone()]);
         claim(&mut q, &ids[0]);
         assert_eq!(state(&q, &ids[0]), TaskState::Running { attempt: 3 });
+    }
+
+    #[test]
+    fn running_report_is_never_resent_after_restart() {
+        let mut q = one_api_report();
+        let id = first(&q);
+        claim(&mut q, &id);
+        q.recover_after_restart();
+        assert_eq!(state(&q, &id), TaskState::SentUnconfirmed);
+        assert!(q.due_retries(Timestamp(i64::MAX)).is_empty());
+        assert!(q.start_processing(&dev()).background.is_empty());
+        assert!(q
+            .claim_and_check(&id, &dev(), &Always(Precondition::Ok))
+            .is_err());
     }
 
     #[test]
