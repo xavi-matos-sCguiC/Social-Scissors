@@ -985,3 +985,33 @@ fn later_does_not_block_a_merge_suggestion() {
     s.absorb(greg_on_instagram());
     assert_eq!(merges_with(&s, &gnode), 1);
 }
+
+#[test]
+fn a_huge_duplicate_chain_still_fills_the_batch() {
+    use scissors_core::decisions::DecisionLog;
+    let mut g = scissors_core::graph::Graph::default();
+    for i in 0..300 {
+        let mut r = person(
+            &format!("contacts:c{i:04}"),
+            scissors_core::model::Source::Contacts(phone_account()),
+            Some(&format!("Person {i}")),
+        );
+        r.phones = vec![format!("+1555{i:07}"), format!("+1555{:07}", i + 1)];
+        g.insert_record(r);
+    }
+    let mut s = scissors_core::Session::new(
+        g,
+        DecisionLog::open(MemoryLogStore::default()).unwrap(),
+        DeviceId("iphone".into()),
+        BATCH_SEED,
+        Box::new(ChaCha8Rng::seed_from_u64(ID_SEED)),
+        COUNTRY.into(),
+    );
+    let b = s.next_batch(now());
+    assert_eq!(b.cards.len(), 10);
+    for c in &b.cards {
+        if let Card::Merge(m) = c {
+            assert!(m.nodes.len() <= scissors_core::config::MAX_MERGE_GROUP);
+        }
+    }
+}

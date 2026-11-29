@@ -26,6 +26,10 @@ pub const BOT_MIN_SIGNALS: usize = 3;
 pub const NAME_SIMILARITY: f64 = 0.90;
 pub const DUP_MIN_SHARED_MUTUALS: u32 = 3;
 pub const MASS_DISAPPEARANCE_MIN: usize = 20;
+/// Most nodes one merge suggestion may hold. Larger linked groups (often a
+/// shared switchboard number or a chain of reused emails) are offered as
+/// their strongest separate pairs instead.
+pub const MAX_MERGE_GROUP: usize = 4;
 
 pub const RETRY_BASE_SECS: i64 = 60;
 pub const RETRY_MAX_ATTEMPTS: u32 = 6;
