@@ -67,8 +67,11 @@ fn unclear_requires_answer_first() {
 #[test]
 fn store_failure_records_nothing() {
     let mut s = demo_session_failing_store();
-    let c = any_card(&mut s);
-    assert!(s.decide(&c, keep_confirmed(), now()).is_err());
+    let c = card_named(&s, "Greg Hollis");
+    assert!(matches!(
+        s.decide(&c, keep_confirmed(), now()),
+        Err(SessionError::Log(_))
+    ));
     assert_eq!(s.queue().pending_count(), 0);
 }
 
@@ -705,4 +708,193 @@ fn undo_merge_still_works_when_only_cards_arrived() {
     s.absorb(cards_only(vec![disappeared("contacts:maya", now())]));
     s.undo_last(now()).unwrap();
     assert_eq!(s.graph(), &before);
+}
+
+fn combine(chosen: &[&str], keep_in: scissors_core::model::AccountRef) -> Action {
+    Action::SamePerson(MergeResolution::Combine {
+        chosen: chosen.iter().map(|r| RecordId((*r).into())).collect(),
+        keep_in,
+    })
+}
+fn google_account() -> scissors_core::model::AccountRef {
+    scissors_core::model::AccountRef {
+        id: "google".into(),
+        display: "Google (personal)".into(),
+        read_only: false,
+        also_in: String::new(),
+    }
+}
+/// Rejects the decision with the given reason and leaves everything untouched.
+fn assert_rejected(
+    s: &mut scissors_core::Session<MemoryLogStore>,
+    c: &Card,
+    a: Action,
+    why: scissors_core::session::InvalidDecision,
+) {
+    let graph = s.graph().clone();
+    let logged = s.log().decisions().len();
+    let tasks = s.queue().tasks().len();
+    match s.decide(c, a.clone(), now()) {
+        Err(SessionError::InvalidDecision(w)) => assert_eq!(w, why, "{a:?}"),
+        other => panic!("{a:?} on {c:?}: expected rejection, got {other:?}"),
+    }
+    assert_eq!(s.graph(), &graph);
+    assert_eq!(s.log().decisions().len(), logged);
+    assert_eq!(s.queue().tasks().len(), tasks);
+}
+
+#[test]
+fn combine_is_validated_before_anything_is_written() {
+    use scissors_core::session::InvalidDecision as I;
+    let mut s = demo_session();
+    let m = merge_card(&mut s);
+    assert_rejected(
+        &mut s,
+        &m,
+        combine(&["contacts:rosa"], phone_account()),
+        I::CombineNeedsTwo,
+    );
+    assert_rejected(
+        &mut s,
+        &m,
+        combine(&["contacts:rosa", "contacts:rosa"], phone_account()),
+        I::CombineNeedsTwo,
+    );
+    assert_rejected(
+        &mut s,
+        &m,
+        combine(&["contacts:rosa", "contacts:greg"], phone_account()),
+        I::CombineRecordNotOnCard(RecordId("contacts:greg".into())),
+    );
+    assert_rejected(
+        &mut s,
+        &m,
+        combine(&["contacts:rosa", "whatsapp:rosa"], google_account()),
+        I::CombineKeepInNotChosen,
+    );
+    // A valid combine is still recorded.
+    assert!(matches!(
+        s.decide(
+            &m,
+            combine(&["contacts:rosa", "whatsapp:rosa"], phone_account()),
+            now()
+        )
+        .unwrap(),
+        DecideOutcome::Recorded { .. }
+    ));
+}
+
+#[test]
+fn combine_with_a_read_only_copy_is_rejected() {
+    use scissors_core::session::InvalidDecision as I;
+    let mut s = demo_session();
+    let work = scissors_core::model::AccountRef {
+        id: "exchange".into(),
+        display: "Exchange (work)".into(),
+        read_only: true,
+        also_in: String::new(),
+    };
+    let mut ro = person(
+        "contacts:rosa-work",
+        scissors_core::model::Source::Contacts(work.clone()),
+        Some("Rosa Diaz"),
+    );
+    ro.phones = vec!["+1 555 010 7781".into()];
+    s.absorb(Reconciliation {
+        added: vec![ro],
+        updated: vec![],
+        verified_cuts: vec![],
+        cards: vec![],
+        os_joined: vec![],
+    });
+    let m = merge_card(&mut s);
+    let Card::Merge(sug) = &m else { unreachable!() };
+    assert_eq!(sug.nodes.len(), 3);
+    assert_rejected(
+        &mut s,
+        &m,
+        combine(&["contacts:rosa", "contacts:rosa-work"], phone_account()),
+        I::CombineReadOnly(RecordId("contacts:rosa-work".into())),
+    );
+    // §6.8: with a read-only copy on the card, only "Keep both copies" is offered.
+    assert_rejected(
+        &mut s,
+        &m,
+        combine(&["contacts:rosa", "whatsapp:rosa"], phone_account()),
+        I::CombineReadOnly(RecordId("contacts:rosa-work".into())),
+    );
+    assert!(matches!(
+        s.decide(&m, Action::SamePerson(MergeResolution::SoftLink), now())
+            .unwrap(),
+        DecideOutcome::Recorded { .. }
+    ));
+}
+
+#[test]
+fn actions_must_fit_the_card_kind() {
+    use scissors_core::session::InvalidDecision as I;
+    let mut s = demo_session();
+    let m = merge_card(&mut s);
+    let greg = card_named(&s, "Greg Hollis");
+    let gone = disappeared("contacts:maya", now());
+    let back = Card::Verification {
+        kind: VerificationKind::Reappeared,
+        records: vec![RecordId("contacts:tom".into())],
+        at: now(),
+    };
+    let conflict = Card::Verification {
+        kind: VerificationKind::ConflictingEdit,
+        records: vec![RecordId("contacts:sam".into())],
+        at: now(),
+    };
+    s.absorb(cards_only(vec![
+        gone.clone(),
+        back.clone(),
+        conflict.clone(),
+    ]));
+    let bad: Vec<(&Card, Action)> = vec![
+        (&m, cut_confirmed()),
+        (&m, keep_confirmed()),
+        (&m, Action::Restore),
+        (&m, answer(FrequencyAnswer::Never)),
+        (&greg, Action::SamePerson(MergeResolution::SoftLink)),
+        (&greg, Action::DifferentPeople),
+        (&greg, Action::Restore),
+        (&greg, Action::LetGo),
+        (&greg, Action::KeepBoth),
+        (&gone, cut_confirmed()),
+        (&gone, keep_confirmed()),
+        (&gone, Action::DifferentPeople),
+        (&gone, Action::KeepBoth),
+        (&back, Action::Restore),
+        (&back, Action::LetGo),
+        (&back, Action::SamePerson(MergeResolution::SoftLink)),
+        (&conflict, cut_confirmed()),
+        (&conflict, Action::Restore),
+    ];
+    for (c, a) in bad {
+        assert_rejected(&mut s, c, a, I::ActionNotForCard);
+    }
+    assert_rejected(
+        &mut s,
+        &conflict,
+        Action::KeepOneVersion(RecordId("contacts:greg".into())),
+        I::VersionNotOnCard(RecordId("contacts:greg".into())),
+    );
+    // Each card kind's own actions still go through.
+    for (c, a) in [
+        (&gone, Action::Restore),
+        (&back, cut_confirmed()),
+        (&conflict, Action::KeepBoth),
+        (&m, Action::Check),
+        (&greg, Action::Later),
+    ] {
+        assert!(
+            matches!(
+                s.decide(c, a.clone(), now()),
+                Ok(DecideOutcome::Recorded { .. })
+            ),
+            "{a:?}"
+        );
+    }
 }

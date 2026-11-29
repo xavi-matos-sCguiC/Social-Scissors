@@ -13,4 +13,4 @@ pub mod signals;
 pub mod tasks;
 pub mod time;
 
-pub use session::{DecideOutcome, Session, SessionError};
+pub use session::{DecideOutcome, InvalidDecision, Session, SessionError};
