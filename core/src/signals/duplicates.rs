@@ -1,6 +1,6 @@
 //! Duplicate detection: people who appear as several records become one merge suggestion.
 
-use crate::config::{DUP_MIN_SHARED_MUTUALS, NAME_SIMILARITY};
+use crate::config::{DUP_MIN_SHARED_MUTUALS, MAX_MERGE_GROUP, NAME_SIMILARITY};
 use crate::graph::Graph;
 use crate::model::NodeId;
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,15 @@ struct PairEvidence {
 impl PairEvidence {
     fn linked(&self) -> bool {
         self.phone || self.email || (self.photo && self.name.is_some()) || self.mutuals.is_some()
+    }
+    /// How strongly the pair points at one person: shared numbers and
+    /// addresses count most, then photo, then name and mutuals.
+    fn strength(&self) -> u32 {
+        4 * u32::from(self.phone)
+            + 4 * u32::from(self.email)
+            + 2 * u32::from(self.photo)
+            + u32::from(self.name.is_some())
+            + u32::from(self.mutuals.is_some())
     }
 }
 
@@ -197,15 +206,15 @@ pub fn find_merge_suggestions_excluding(
         .collect();
     add_group(&with_mutuals);
 
-    // Link nodes, accumulating per-pair evidence per component.
+    // Link nodes, keeping each linked pair's evidence.
     let mut parent: Vec<usize> = (0..list.len()).collect();
-    let mut pairs: Vec<(usize, PairEvidence)> = vec![];
+    let mut pairs: Vec<(usize, usize, PairEvidence)> = vec![];
     for (i, j) in candidates {
         let ev = pair_evidence(list[i], list[j]);
         if ev.linked() {
             let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
             parent[rj.max(ri)] = rj.min(ri);
-            pairs.push((i, ev));
+            pairs.push((i, j, ev));
         }
     }
     let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -213,25 +222,20 @@ pub fn find_merge_suggestions_excluding(
         let root = find(&mut parent, i);
         components.entry(root).or_default().push(i);
     }
-
-    let mut pair_roots: Vec<(usize, PairEvidence)> = vec![];
-    for (i, ev) in pairs {
-        pair_roots.push((find(&mut parent, i), ev));
+    let mut by_root: BTreeMap<usize, Vec<(usize, usize, &PairEvidence)>> = BTreeMap::new();
+    for (i, j, ev) in &pairs {
+        by_root
+            .entry(find(&mut parent, *i))
+            .or_default()
+            .push((*i, *j, ev));
     }
 
-    let mut out = vec![];
-    for (root, members) in components {
-        if members.len() < 2 {
-            continue;
-        }
+    let build = |members: &[usize], evs: &[&PairEvidence]| -> MergeSuggestion {
         let nodes: Vec<NodeId> = members.iter().map(|&i| ids[i].clone()).collect();
-        if dismissed.contains(&nodes) {
-            continue;
-        }
         let (mut phone, mut email, mut photo) = (false, false, false);
         let mut name: Option<f64> = None;
         let mut mutuals: Option<u32> = None;
-        for (_, ev) in pair_roots.iter().filter(|(r, _)| *r == root) {
+        for ev in evs {
             phone |= ev.phone;
             email |= ev.email;
             photo |= ev.photo;
@@ -263,13 +267,49 @@ pub fn find_merge_suggestions_excluding(
         let phones: Vec<_> = members.iter().map(|&i| &list[i].phones).collect();
         let emails: Vec<_> = members.iter().map(|&i| &list[i].emails).collect();
         let photos: Vec<_> = members.iter().map(|&i| &list[i].photos).collect();
-        out.push(MergeSuggestion {
+        MergeSuggestion {
             nodes,
             evidence,
             phone_nodes: most_shared(&phones),
             email_nodes: most_shared(&emails),
             photo_nodes: most_shared(&photos),
+        }
+    };
+
+    let mut out = vec![];
+    for (root, members) in components {
+        if members.len() < 2 {
+            continue;
+        }
+        let in_component = by_root.remove(&root).unwrap_or_default();
+        if members.len() <= MAX_MERGE_GROUP {
+            let nodes: Vec<NodeId> = members.iter().map(|&i| ids[i].clone()).collect();
+            if dismissed.contains(&nodes) {
+                continue;
+            }
+            let evs: Vec<&PairEvidence> = in_component.iter().map(|(_, _, e)| *e).collect();
+            out.push(build(&members, &evs));
+            continue;
+        }
+        // Too big to be one person's accounts: offer the strongest pairs,
+        // each node in at most one of them.
+        let mut ranked = in_component;
+        ranked.sort_by(|a, b| {
+            b.2.strength()
+                .cmp(&a.2.strength())
+                .then((a.0, a.1).cmp(&(b.0, b.1)))
         });
+        let mut used: BTreeSet<usize> = BTreeSet::new();
+        for (i, j, ev) in ranked {
+            if used.contains(&i) || used.contains(&j) {
+                continue;
+            }
+            if dismissed.contains(&vec![ids[i].clone(), ids[j].clone()]) {
+                continue;
+            }
+            used.extend([i, j]);
+            out.push(build(&[i, j], &[ev]));
+        }
     }
     out.sort_by(|a, b| a.nodes.cmp(&b.nodes));
     out
@@ -570,6 +610,63 @@ mod tests {
             )),
             "Same mobile number in 3 of 4 · same photo in 3"
         );
+    }
+    /// `n` records in a chain: record i shares one number with i-1 and one with i+1.
+    fn chain(n: usize) -> Graph {
+        let mut g = Graph::default();
+        for i in 0..n {
+            let mut r = rec(&format!("c{i:04}"), acct("icloud"), &format!("Person {i}"));
+            r.phones = vec![format!("+1555{i:07}"), format!("+1555{:07}", i + 1)];
+            g.insert_record(r);
+        }
+        g
+    }
+    #[test]
+    fn long_chains_fall_back_to_disjoint_pairs() {
+        let s = find_merge_suggestions(&chain(10), "1", &Default::default());
+        assert!(!s.is_empty());
+        let mut seen = BTreeSet::new();
+        for m in &s {
+            assert!(
+                m.nodes.len() >= 2 && m.nodes.len() <= MAX_MERGE_GROUP,
+                "{m:?}"
+            );
+            for n in &m.nodes {
+                assert!(seen.insert(n.clone()), "{n:?} in two suggestions");
+            }
+            assert!(m.evidence.contains(&DupEvidence::SamePhone));
+        }
+        assert_eq!(s.len(), 5);
+        assert_eq!(
+            s,
+            find_merge_suggestions(&chain(10), "1", &Default::default())
+        );
+    }
+    #[test]
+    fn groups_up_to_the_cap_stay_whole() {
+        let s = find_merge_suggestions(&chain(MAX_MERGE_GROUP), "1", &Default::default());
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].nodes.len(), MAX_MERGE_GROUP);
+    }
+    #[test]
+    fn strongest_pair_wins_in_a_long_chain() {
+        // c0..c5 chained by phone; c2 and c3 also share an email.
+        let mut g = Graph::default();
+        for i in 0..6 {
+            let mut r = rec(&format!("c{i}"), acct("icloud"), &format!("Person {i}"));
+            r.phones = vec![format!("+1555{i:07}"), format!("+1555{:07}", i + 1)];
+            if i == 2 || i == 3 {
+                r.emails = vec!["shared@example.com".into()];
+            }
+            g.insert_record(r);
+        }
+        let s = find_merge_suggestions(&g, "1", &Default::default());
+        let n = |id: &str| g.node_of(&RecordId(id.into())).unwrap().clone();
+        assert!(s
+            .iter()
+            .any(|m| m.nodes == vec![n("c2"), n("c3")]
+                && m.evidence.contains(&DupEvidence::SameEmail)));
+        assert!(s.iter().all(|m| m.nodes.len() == 2));
     }
     #[test]
     fn excluded_nodes_take_no_part() {
