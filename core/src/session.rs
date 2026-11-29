@@ -11,7 +11,7 @@ use crate::decisions::{
     Action, Decision, DecisionId, DecisionLog, LogError, LogStore, MergeResolution,
 };
 use crate::deck::batch::{compose_batch, Batch, CalibrationHistory, CardPool};
-use crate::deck::cards::{card_ref, classify_node, Card, CardKind, CardRef};
+use crate::deck::cards::{card_ref, classify_node, same_verification, Card, CardKind, CardRef};
 use crate::deck::labels::{labels, DirectionLabels};
 use crate::graph::Graph;
 use crate::guards::{guard_for, BreakKind, Guard, GuardSession};
@@ -433,7 +433,18 @@ impl<S: LogStore> Session<S> {
         }
         for c in r.cards {
             let key = card_ref(&c);
-            if !self.verifications.iter().any(|v| card_ref(v) == key) {
+            // A re-read that reports a situation already on an open card, or
+            // one whose decision is still being carried out, is the same occurrence.
+            let latest = self.latest_by_card();
+            let live = |v: &Card| {
+                let d = latest.get(&card_ref(v)).copied();
+                is_open(d) || d.is_some_and(|d| self.queue.has_unfinished(&d.id))
+            };
+            let known = self
+                .verifications
+                .iter()
+                .any(|v| card_ref(v) == key || (same_verification(v, &c) && live(v)));
+            if !known {
                 self.verifications.push(c);
             }
         }

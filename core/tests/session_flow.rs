@@ -518,6 +518,72 @@ fn undo_while_delete_runs_then_unknown_outcome_is_not_reoffered() {
     assert_eq!(s.queue().pending_count(), 0);
 }
 
+fn disappeared(rec: &str, at: scissors_core::time::Timestamp) -> Card {
+    Card::Verification {
+        kind: VerificationKind::Disappeared {
+            decided_keep_at: None,
+        },
+        records: vec![RecordId(rec.into())],
+        at,
+    }
+}
+fn cards_only(cards: Vec<Card>) -> Reconciliation {
+    Reconciliation {
+        added: vec![],
+        updated: vec![],
+        verified_cuts: vec![],
+        cards,
+        os_joined: vec![],
+    }
+}
+fn verification_cards(s: &scissors_core::Session<MemoryLogStore>) -> Vec<Card> {
+    s.pool(now())
+        .cards
+        .into_iter()
+        .filter(|c| matches!(c, Card::Verification { .. }))
+        .collect()
+}
+
+#[test]
+fn second_disappearance_after_restore_is_a_new_card() {
+    use scissors_core::tasks::queue::Precondition;
+    let mut s = demo_session();
+    let first = disappeared("contacts:maya", now());
+    s.absorb(cards_only(vec![first.clone()]));
+    s.decide(&first, Action::Restore, now()).unwrap();
+    let dev = DeviceId("iphone".into());
+    for id in s.queue().start_processing(&dev).background {
+        s.queue()
+            .claim_and_check(&id, &dev, &Pc(Precondition::Ok))
+            .unwrap();
+        s.queue().on_success(&id).unwrap();
+    }
+    assert!(verification_cards(&s).is_empty());
+    // Maya disappears again a week later: that is a new occurrence (§6.7).
+    let second = disappeared("contacts:maya", now().plus_secs(7 * DAY));
+    s.absorb(cards_only(vec![second.clone()]));
+    assert_eq!(verification_cards(&s), vec![second]);
+}
+
+#[test]
+fn a_repeated_report_of_an_open_disappearance_is_one_card() {
+    let mut s = demo_session();
+    let first = disappeared("contacts:maya", now());
+    s.absorb(cards_only(vec![first.clone()]));
+    s.absorb(cards_only(vec![disappeared(
+        "contacts:maya",
+        now().plus_secs(DAY),
+    )]));
+    assert_eq!(verification_cards(&s), vec![first.clone()]);
+    // Still one card while its restore has not run yet.
+    s.decide(&first, Action::Restore, now()).unwrap();
+    s.absorb(cards_only(vec![disappeared(
+        "contacts:maya",
+        now().plus_secs(2 * DAY),
+    )]));
+    assert!(verification_cards(&s).is_empty());
+}
+
 #[test]
 fn absorb_os_joined_merges_nodes() {
     let mut s = demo_session();

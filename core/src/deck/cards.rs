@@ -41,7 +41,10 @@ pub enum Card {
     },
 }
 
-/// Stable key the decision log uses to refer to a card.
+/// Stable key the decision log uses to refer to a card. A verification key
+/// hashes a fixed kind tag, the source's stable id (mass disappearance only),
+/// the occurrence time and the sorted record ids, so each new occurrence of a
+/// situation (a restored contact disappearing again) is a new card.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum CardRef {
     Node(NodeId),
@@ -57,11 +60,11 @@ pub fn card_ref(c: &Card) -> CardRef {
             nodes.sort();
             CardRef::Merge(nodes)
         }
-        Card::Verification { kind, records, .. } => {
+        Card::Verification { kind, records, at } => {
             let mut ids: Vec<&str> = records.iter().map(|r| r.0.as_str()).collect();
             ids.sort_unstable();
-            let kind_json = serde_json::to_string(kind).unwrap_or_default();
-            let mut input = kind_json;
+            let (tag, source) = verification_identity(kind);
+            let mut input = format!("verification/v1\n{tag}\n{source}\n{}", at.0);
             for id in ids {
                 input.push('\n');
                 input.push_str(id);
@@ -69,6 +72,52 @@ pub fn card_ref(c: &Card) -> CardRef {
             let digest = Sha256::digest(input.as_bytes());
             CardRef::Verification(digest.iter().map(|b| format!("{b:02x}")).collect())
         }
+    }
+}
+
+/// The stable parts of a verification kind: a fixed tag and, for a mass
+/// disappearance, the source's stable id. Display copy (account names,
+/// "also in" text), counts and context such as `decided_keep_at` are left out,
+/// so renaming an account never orphans a decision.
+fn verification_identity(kind: &VerificationKind) -> (&'static str, String) {
+    match kind {
+        VerificationKind::Disappeared { .. } => ("disappeared", String::new()),
+        VerificationKind::Reappeared => ("reappeared", String::new()),
+        VerificationKind::ConflictingEdit => ("conflicting-edit", String::new()),
+        VerificationKind::MassDisappearance { source, .. } => (
+            "mass-disappearance",
+            match source {
+                Source::Contacts(a) => format!("contacts:{}", a.id),
+                Source::Network(n) => format!("network:{n:?}"),
+            },
+        ),
+    }
+}
+
+/// True when two verification cards report the same situation for the same
+/// records, whatever occurrence (`at`) each belongs to.
+pub fn same_verification(a: &Card, b: &Card) -> bool {
+    match (a, b) {
+        (
+            Card::Verification {
+                kind: ka,
+                records: ra,
+                ..
+            },
+            Card::Verification {
+                kind: kb,
+                records: rb,
+                ..
+            },
+        ) => {
+            let sorted = |r: &[RecordId]| {
+                let mut v = r.to_vec();
+                v.sort();
+                v
+            };
+            verification_identity(ka) == verification_identity(kb) && sorted(ra) == sorted(rb)
+        }
+        _ => false,
     }
 }
 
@@ -288,6 +337,79 @@ pub(crate) mod tests {
             CardRef::Verification(h) => assert_eq!(h.len(), 64),
             _ => panic!("expected verification ref"),
         }
+    }
+    fn vref(c: &Card) -> String {
+        match card_ref(c) {
+            CardRef::Verification(h) => h,
+            other => panic!("expected verification ref, got {other:?}"),
+        }
+    }
+    #[test]
+    fn verification_key_golden_vectors() {
+        // sha256("verification/v1\nreappeared\n\n1800000000\na\nb")
+        let c = Card::Verification {
+            kind: VerificationKind::Reappeared,
+            records: vec![RecordId("b".into()), RecordId("a".into())],
+            at: now(),
+        };
+        assert_eq!(
+            vref(&c),
+            "3dcd98219617c77b92ebb5dda126c55abdf85fa7d1d31560cbd1475af6993b3f"
+        );
+        // sha256("verification/v1\nmass-disappearance\ncontacts:g\n1800000000\na")
+        let m = Card::Verification {
+            kind: VerificationKind::MassDisappearance {
+                source: Source::Contacts(AccountRef {
+                    id: "g".into(),
+                    display: "Google".into(),
+                    read_only: false,
+                    also_in: String::new(),
+                }),
+                count: 1,
+            },
+            records: vec![RecordId("a".into())],
+            at: now(),
+        };
+        assert_eq!(
+            vref(&m),
+            "a9bc356b957826484c22cdfad045e3ff44eb3c3dd634ce79693a1bc82892b00f"
+        );
+    }
+    #[test]
+    fn verification_key_ignores_display_copy_and_tracks_occurrence() {
+        let mass = |display: &str, also_in: &str, count: usize, at: Timestamp| Card::Verification {
+            kind: VerificationKind::MassDisappearance {
+                source: Source::Contacts(AccountRef {
+                    id: "g".into(),
+                    display: display.into(),
+                    read_only: false,
+                    also_in: also_in.into(),
+                }),
+                count,
+            },
+            records: vec![RecordId("a".into())],
+            at,
+        };
+        assert_eq!(
+            vref(&mass("Google", "", 1, now())),
+            vref(&mass("Google (personal)", "Also in Gmail", 1, now()))
+        );
+        assert_ne!(
+            vref(&mass("Google", "", 1, now())),
+            vref(&mass("Google", "", 1, now().plus_secs(1)))
+        );
+        let dis = |keep: Option<Timestamp>, at: Timestamp| Card::Verification {
+            kind: VerificationKind::Disappeared {
+                decided_keep_at: keep,
+            },
+            records: vec![RecordId("a".into())],
+            at,
+        };
+        assert_eq!(vref(&dis(None, now())), vref(&dis(Some(now()), now())));
+        assert_ne!(
+            vref(&dis(None, now())),
+            vref(&dis(None, now().plus_secs(60)))
+        );
     }
     #[test]
     fn node_and_merge_refs() {
