@@ -747,6 +747,7 @@ fn assert_rejected(
 fn combine_is_validated_before_anything_is_written() {
     use scissors_core::session::InvalidDecision as I;
     let mut s = demo_session();
+    add_rosa_copy(&mut s, "contacts:rosa-google", google_account());
     let m = merge_card(&mut s);
     assert_rejected(
         &mut s,
@@ -763,25 +764,94 @@ fn combine_is_validated_before_anything_is_written() {
     assert_rejected(
         &mut s,
         &m,
-        combine(&["contacts:rosa", "contacts:greg"], phone_account()),
-        I::CombineRecordNotOnCard(RecordId("contacts:greg".into())),
+        combine(
+            &["contacts:rosa", "contacts:rosa-google", "contacts:rosa"],
+            phone_account(),
+        ),
+        I::CombineDuplicate(RecordId("contacts:rosa".into())),
     );
     assert_rejected(
         &mut s,
         &m,
-        combine(&["contacts:rosa", "whatsapp:rosa"], google_account()),
+        combine(&["contacts:rosa", "contacts:greg"], phone_account()),
+        I::CombineRecordNotOnCard(RecordId("contacts:greg".into())),
+    );
+    // A network account can't be combined into an address book.
+    assert_rejected(
+        &mut s,
+        &m,
+        combine(&["contacts:rosa", "whatsapp:rosa"], phone_account()),
+        I::CombineNotAContact(RecordId("whatsapp:rosa".into())),
+    );
+    let exchange = scissors_core::model::AccountRef {
+        id: "exchange".into(),
+        display: "Exchange (work)".into(),
+        read_only: false,
+        also_in: String::new(),
+    };
+    assert_rejected(
+        &mut s,
+        &m,
+        combine(&["contacts:rosa", "contacts:rosa-google"], exchange),
         I::CombineKeepInNotChosen,
     );
     // A valid combine is still recorded.
     assert!(matches!(
         s.decide(
             &m,
-            combine(&["contacts:rosa", "whatsapp:rosa"], phone_account()),
+            combine(&["contacts:rosa", "contacts:rosa-google"], phone_account()),
             now()
         )
         .unwrap(),
         DecideOutcome::Recorded { .. }
     ));
+}
+
+/// Adds another copy of Rosa (same number) in the given account.
+fn add_rosa_copy(
+    s: &mut scissors_core::Session<MemoryLogStore>,
+    id: &str,
+    acct: scissors_core::model::AccountRef,
+) {
+    let mut r = person(
+        id,
+        scissors_core::model::Source::Contacts(acct),
+        Some("Rosa Diaz"),
+    );
+    r.phones = vec!["+1 555 010 7781".into()];
+    s.absorb(Reconciliation {
+        added: vec![r],
+        updated: vec![],
+        verified_cuts: vec![],
+        cards: vec![],
+        os_joined: vec![],
+    });
+}
+
+#[test]
+fn merging_someone_already_decided_on_is_rejected() {
+    use scissors_core::session::InvalidDecision as I;
+    let mut s = demo_session();
+    add_rosa_copy(&mut s, "contacts:rosa-google", google_account());
+    // The app still holds the merge card when Rosa's own card is cut.
+    let m = merge_card(&mut s);
+    let rosa = card_named(&s, "Rosa Díaz");
+    let Card::Node { node, .. } = rosa.clone() else {
+        unreachable!()
+    };
+    s.decide(&rosa, answer(FrequencyAnswer::Rarely), now())
+        .unwrap();
+    assert!(matches!(
+        s.decide(&rosa, cut_confirmed(), now()).unwrap(),
+        DecideOutcome::Recorded { .. }
+    ));
+    for a in [
+        Action::SamePerson(MergeResolution::SoftLink),
+        Action::SamePerson(MergeResolution::PlatformLink),
+        combine(&["contacts:rosa", "contacts:rosa-google"], phone_account()),
+    ] {
+        assert_rejected(&mut s, &m, a, I::MergeIncludesDecided(node.clone()));
+    }
 }
 
 #[test]
@@ -807,9 +877,10 @@ fn combine_with_a_read_only_copy_is_rejected() {
         cards: vec![],
         os_joined: vec![],
     });
+    add_rosa_copy(&mut s, "contacts:rosa-google", google_account());
     let m = merge_card(&mut s);
     let Card::Merge(sug) = &m else { unreachable!() };
-    assert_eq!(sug.nodes.len(), 3);
+    assert_eq!(sug.nodes.len(), 4);
     assert_rejected(
         &mut s,
         &m,
@@ -820,7 +891,7 @@ fn combine_with_a_read_only_copy_is_rejected() {
     assert_rejected(
         &mut s,
         &m,
-        combine(&["contacts:rosa", "whatsapp:rosa"], phone_account()),
+        combine(&["contacts:rosa", "contacts:rosa-google"], phone_account()),
         I::CombineReadOnly(RecordId("contacts:rosa-work".into())),
     );
     assert!(matches!(

@@ -64,6 +64,12 @@ pub enum InvalidDecision {
     CombineReadOnly(RecordId),
     #[error("{0:?} is not one of the versions on this card")]
     VersionNotOnCard(RecordId),
+    #[error("{0:?} is chosen more than once")]
+    CombineDuplicate(RecordId),
+    #[error("{0:?} is not an address-book contact, so it can't be combined")]
+    CombineNotAContact(RecordId),
+    #[error("{0:?} was already decided on, so it can't be merged")]
+    MergeIncludesDecided(NodeId),
 }
 
 /// What a decision's graph effect replaced: the previous value of every node
@@ -191,28 +197,10 @@ impl<S: LogStore> Session<S> {
         out
     }
 
-    /// Every candidate card: open node cards, merge suggestions, and stored
-    /// verification cards. Returning cards come last.
-    pub fn pool(&self, now: Timestamp) -> CardPool {
-        let latest = self.latest_by_card();
-        let dismissed: BTreeSet<Vec<NodeId>> = latest
-            .iter()
-            .filter_map(|(r, d)| match r {
-                CardRef::Merge(nodes) if d.action == Action::DifferentPeople => Some(nodes.clone()),
-                _ => None,
-            })
-            .collect();
-
-        let mut candidates: Vec<Card> = self
-            .graph
-            .nodes()
-            .map(|n| Card::Node {
-                node: n.id.clone(),
-                kind: classify_node(&self.graph, &n.id, now),
-            })
-            .collect();
-        // People with a final decision, or with removals still queued, are not
-        // offered for a merge: the merged node would inherit their decision.
+    /// People with a final decision, or with removals still queued. They are
+    /// not offered for a merge, and a merge that includes one is refused: the
+    /// merged node would inherit their decision.
+    fn decided_nodes(&self, latest: &BTreeMap<CardRef, &Decision>) -> BTreeSet<NodeId> {
         let mut decided: BTreeSet<NodeId> = latest
             .iter()
             .filter_map(|(r, d)| match r {
@@ -240,6 +228,30 @@ impl<S: LogStore> Session<S> {
                 decided.insert(n.clone());
             }
         }
+        decided
+    }
+
+    /// Every candidate card: open node cards, merge suggestions, and stored
+    /// verification cards. Returning cards come last.
+    pub fn pool(&self, now: Timestamp) -> CardPool {
+        let latest = self.latest_by_card();
+        let dismissed: BTreeSet<Vec<NodeId>> = latest
+            .iter()
+            .filter_map(|(r, d)| match r {
+                CardRef::Merge(nodes) if d.action == Action::DifferentPeople => Some(nodes.clone()),
+                _ => None,
+            })
+            .collect();
+
+        let mut candidates: Vec<Card> = self
+            .graph
+            .nodes()
+            .map(|n| Card::Node {
+                node: n.id.clone(),
+                kind: classify_node(&self.graph, &n.id, now),
+            })
+            .collect();
+        let decided = self.decided_nodes(&latest);
         candidates.extend(
             find_merge_suggestions_excluding(
                 &self.graph,
@@ -461,9 +473,21 @@ impl<S: LogStore> Session<S> {
         if !fits {
             return Err(InvalidDecision::ActionNotForCard);
         }
+        let decided = match c {
+            Card::Merge(_) => self.decided_nodes(&self.latest_by_card()),
+            _ => BTreeSet::new(),
+        };
         match (c, a) {
             (Card::Verification { records, .. }, A::KeepOneVersion(r)) if !records.contains(r) => {
                 Err(InvalidDecision::VersionNotOnCard(r.clone()))
+            }
+            (Card::Merge(m), A::SamePerson(_)) if m.nodes.iter().any(|n| decided.contains(n)) => {
+                let n = m
+                    .nodes
+                    .iter()
+                    .find(|n| decided.contains(*n))
+                    .expect("checked");
+                Err(InvalidDecision::MergeIncludesDecided(n.clone()))
             }
             (Card::Merge(m), A::SamePerson(MergeResolution::Combine { chosen, keep_in })) => {
                 let on_card: Vec<&RecordId> = m
@@ -476,8 +500,21 @@ impl<S: LogStore> Session<S> {
                 if distinct.len() < 2 {
                     return Err(InvalidDecision::CombineNeedsTwo);
                 }
+                let mut seen: BTreeSet<&RecordId> = BTreeSet::new();
+                if let Some(r) = chosen.iter().find(|r| !seen.insert(r)) {
+                    return Err(InvalidDecision::CombineDuplicate(r.clone()));
+                }
                 if let Some(r) = chosen.iter().find(|r| !on_card.contains(r)) {
                     return Err(InvalidDecision::CombineRecordNotOnCard(r.clone()));
+                }
+                let is_contact = |r: &RecordId| {
+                    matches!(
+                        self.graph.record(r).map(|r| &r.source),
+                        Some(Source::Contacts(_))
+                    )
+                };
+                if let Some(r) = chosen.iter().find(|r| !is_contact(r)) {
+                    return Err(InvalidDecision::CombineNotAContact(r.clone()));
                 }
                 let read_only = |r: &RecordId| {
                     matches!(self.graph.record(r).map(|r| &r.source),
