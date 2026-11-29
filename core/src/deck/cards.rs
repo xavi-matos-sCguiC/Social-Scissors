@@ -1,7 +1,7 @@
 //! Cards the swipe deck shows, their stable keys, and their titles.
 
 use crate::graph::Graph;
-use crate::model::{NodeId, Record, RecordId, Source};
+use crate::model::{Network, NodeId, Record, RecordId, Source};
 use crate::signals::bots::assess_bot;
 use crate::signals::duplicates::MergeSuggestion;
 use crate::signals::freshness::{freshness, Freshness};
@@ -88,9 +88,27 @@ fn verification_identity(kind: &VerificationKind) -> (&'static str, String) {
             "mass-disappearance",
             match source {
                 Source::Contacts(a) => format!("contacts:{}", a.id),
-                Source::Network(n) => format!("network:{n:?}"),
+                Source::Network(n) => format!("network:{}", network_key(*n)),
             },
         ),
+    }
+}
+
+/// Persisted in verification keys: never change these strings.
+fn network_key(n: Network) -> &'static str {
+    match n {
+        Network::Telegram => "telegram",
+        Network::Bluesky => "bluesky",
+        Network::Mastodon => "mastodon",
+        Network::Discord => "discord",
+        Network::X => "x",
+        Network::LinkedIn => "linkedin",
+        Network::Reddit => "reddit",
+        Network::TikTok => "tiktok",
+        Network::Facebook => "facebook",
+        Network::Instagram => "instagram",
+        Network::Snapchat => "snapchat",
+        Network::WhatsApp => "whatsapp",
     }
 }
 
@@ -374,6 +392,41 @@ pub(crate) mod tests {
             vref(&m),
             "a9bc356b957826484c22cdfad045e3ff44eb3c3dd634ce79693a1bc82892b00f"
         );
+    }
+    #[test]
+    fn verification_key_golden_vector_for_a_network_source() {
+        // sha256("verification/v1\nmass-disappearance\nnetwork:mastodon\n1800000000\na")
+        let m = Card::Verification {
+            kind: VerificationKind::MassDisappearance {
+                source: Source::Network(Network::Mastodon),
+                count: 1,
+            },
+            records: vec![RecordId("a".into())],
+            at: now(),
+        };
+        assert_eq!(
+            vref(&m),
+            "f14bb4f211d8e5055e38a37f4ca0317699770a73c9f03b2d0ba09497ecfe0fd6"
+        );
+    }
+    #[test]
+    fn network_keys_are_distinct() {
+        let all = [
+            Network::Telegram,
+            Network::Bluesky,
+            Network::Mastodon,
+            Network::Discord,
+            Network::X,
+            Network::LinkedIn,
+            Network::Reddit,
+            Network::TikTok,
+            Network::Facebook,
+            Network::Instagram,
+            Network::Snapchat,
+            Network::WhatsApp,
+        ];
+        let keys: std::collections::BTreeSet<&str> = all.iter().map(|n| network_key(*n)).collect();
+        assert_eq!(keys.len(), all.len());
     }
     #[test]
     fn verification_key_ignores_display_copy_and_tracks_occurrence() {
