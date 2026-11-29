@@ -72,6 +72,17 @@ pub struct Queue {
     compensations: BTreeSet<TaskId>,
 }
 
+fn is_unfinished(s: &TaskState) -> bool {
+    !matches!(
+        s,
+        TaskState::Done
+            | TaskState::Cancelled
+            | TaskState::Skipped
+            | TaskState::SentUnconfirmed
+            | TaskState::CouldntFinish { .. }
+    )
+}
+
 /// What reverses a task that finished, if anything does (§11.5).
 fn compensation_for(kind: &TaskKind) -> Vec<(TaskKind, TaskMode)> {
     match kind {
@@ -480,17 +491,15 @@ impl Queue {
     pub fn pending_count(&self) -> usize {
         self.tasks
             .iter()
-            .filter(|t| {
-                !matches!(
-                    t.state,
-                    TaskState::Done
-                        | TaskState::Cancelled
-                        | TaskState::Skipped
-                        | TaskState::SentUnconfirmed
-                        | TaskState::CouldntFinish { .. }
-                )
-            })
+            .filter(|t| is_unfinished(&t.state))
             .count()
+    }
+
+    /// True while any task of the decision is still to run or settle.
+    pub fn has_unfinished(&self, decision: &DecisionId) -> bool {
+        self.tasks
+            .iter()
+            .any(|t| &t.decision == decision && is_unfinished(&t.state))
     }
 
     pub fn tasks(&self) -> &[Task] {
