@@ -337,13 +337,13 @@ impl<S: LogStore> Session<S> {
             return Err(SessionError::UnknownCard);
         }
 
-        // 1. An unclear card needs a frequency answer before a Keep or Cut.
-        if let Card::Node {
-            node,
-            kind: CardKind::Unclear,
-        } = c
-        {
-            if !self.has_live_answer(node, now) && !matches!(a, Action::Later | Action::Answer(_)) {
+        // 1. An unclear node needs a frequency answer before a Keep or Cut. The
+        //    kind comes from the graph now, not from the card the caller holds.
+        if let Card::Node { node, .. } = c {
+            if classify_node(&self.graph, node, now) == CardKind::Unclear
+                && !self.has_live_answer(node, now)
+                && !matches!(a, Action::Later | Action::Answer(_))
+            {
                 return Ok(DecideOutcome::NeedsAnswerFirst);
             }
         }
