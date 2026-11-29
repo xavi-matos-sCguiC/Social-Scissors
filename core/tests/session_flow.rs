@@ -898,3 +898,90 @@ fn actions_must_fit_the_card_kind() {
         );
     }
 }
+
+/// Gives Greg's contact an email and brings in an Instagram account with it.
+fn greg_on_instagram() -> Reconciliation {
+    let old = person(
+        "contacts:greg",
+        scissors_core::model::Source::Contacts(phone_account()),
+        Some("Greg Hollis"),
+    );
+    let mut upd = old.clone();
+    upd.version = 2;
+    upd.emails = vec!["greg@hollis.example".into()];
+    upd.last_interaction = Some(days_ago(800));
+    let mut ig = person(
+        "instagram:greg",
+        scissors_core::model::Source::Network(scissors_core::model::Network::Instagram),
+        Some("Greg Hollis"),
+    );
+    ig.emails = vec!["greg@hollis.example".into()];
+    Reconciliation {
+        added: vec![ig],
+        updated: vec![(old, upd)],
+        verified_cuts: vec![],
+        cards: vec![],
+        os_joined: vec![],
+    }
+}
+fn merges_with(
+    s: &scissors_core::Session<MemoryLogStore>,
+    n: &scissors_core::model::NodeId,
+) -> usize {
+    s.pool(now())
+        .cards
+        .iter()
+        .filter(|c| matches!(c, Card::Merge(m) if m.nodes.contains(n)))
+        .count()
+}
+
+#[test]
+fn decided_people_are_not_suggested_for_a_merge() {
+    let mut s = demo_session();
+    let greg = card_named(&s, "Greg Hollis");
+    let Card::Node { node: gnode, .. } = greg.clone() else {
+        unreachable!()
+    };
+    s.decide(&greg, cut(), now()).unwrap();
+    s.absorb(greg_on_instagram());
+    assert_eq!(merges_with(&s, &gnode), 0);
+    // The new account is its own card, not hidden behind Greg's cut.
+    let ig = s
+        .graph()
+        .node_of(&RecordId("instagram:greg".into()))
+        .unwrap()
+        .clone();
+    assert!(s
+        .pool(now())
+        .cards
+        .iter()
+        .any(|c| matches!(c, Card::Node { node, .. } if *node == ig)));
+}
+
+#[test]
+fn people_with_pending_cut_tasks_are_not_suggested_for_a_merge() {
+    let mut s = demo_session();
+    let gnode = node_named(&s, "Greg Hollis");
+    let back = Card::Verification {
+        kind: VerificationKind::Reappeared,
+        records: vec![RecordId("contacts:greg".into())],
+        at: now(),
+    };
+    s.absorb(cards_only(vec![back.clone()]));
+    s.decide(&back, cut_confirmed(), now()).unwrap();
+    assert_eq!(s.queue().pending_count(), 1);
+    s.absorb(greg_on_instagram());
+    assert_eq!(merges_with(&s, &gnode), 0);
+}
+
+#[test]
+fn later_does_not_block_a_merge_suggestion() {
+    let mut s = demo_session();
+    let greg = card_named(&s, "Greg Hollis");
+    let Card::Node { node: gnode, .. } = greg.clone() else {
+        unreachable!()
+    };
+    s.decide(&greg, Action::Later, now()).unwrap();
+    s.absorb(greg_on_instagram());
+    assert_eq!(merges_with(&s, &gnode), 1);
+}

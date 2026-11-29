@@ -125,6 +125,20 @@ pub enum TaskState {
     RecheckAfterUndo,
 }
 
+impl TaskState {
+    /// True once nothing more will happen to the task on its own.
+    pub fn is_settled(&self) -> bool {
+        matches!(
+            self,
+            TaskState::Done
+                | TaskState::Cancelled
+                | TaskState::Skipped
+                | TaskState::SentUnconfirmed
+                | TaskState::CouldntFinish { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TaskError {
     Offline,
