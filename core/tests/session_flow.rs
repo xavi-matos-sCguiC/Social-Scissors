@@ -1015,3 +1015,63 @@ fn a_huge_duplicate_chain_still_fills_the_batch() {
         }
     }
 }
+
+/// A store whose Nth append (1-based) fails once.
+struct FailOnAppend {
+    inner: MemoryLogStore,
+    appends: usize,
+    fail_on: usize,
+}
+impl scissors_core::decisions::LogStore for FailOnAppend {
+    fn append_durable(&mut self, b: &[u8]) -> Result<(), scissors_core::decisions::StoreError> {
+        self.appends += 1;
+        if self.appends == self.fail_on {
+            return Err(scissors_core::decisions::StoreError::Write(
+                "disk full".into(),
+            ));
+        }
+        self.inner.append_durable(b)
+    }
+    fn read_all(&self) -> Result<Vec<Vec<u8>>, scissors_core::decisions::StoreError> {
+        self.inner.read_all()
+    }
+}
+
+#[test]
+fn undo_whose_log_write_fails_changes_nothing_and_can_be_retried() {
+    use scissors_core::decisions::DecisionLog;
+    let store = FailOnAppend {
+        inner: MemoryLogStore::default(),
+        appends: 0,
+        fail_on: 2,
+    };
+    let mut s = scissors_core::Session::new(
+        demo_graph(),
+        DecisionLog::open(store).unwrap(),
+        DeviceId("iphone".into()),
+        BATCH_SEED,
+        Box::new(ChaCha8Rng::seed_from_u64(ID_SEED)),
+        COUNTRY.into(),
+    );
+    let before = s.graph().clone();
+    let m = Card::Merge(
+        scissors_core::signals::duplicates::find_merge_suggestions(
+            s.graph(),
+            COUNTRY,
+            &Default::default(),
+        )
+        .remove(0),
+    );
+    s.decide(&m, Action::SamePerson(MergeResolution::SoftLink), now())
+        .unwrap();
+    let merged = s.graph().clone();
+    let tasks = s.queue().tasks().to_vec();
+    assert!(matches!(s.undo_last(now()), Err(SessionError::Log(_))));
+    assert_eq!(s.graph(), &merged);
+    assert_eq!(s.log().decisions().len(), 1);
+    assert_eq!(s.queue().tasks(), tasks.as_slice());
+    // The snapshot survived the failed write: a retry undoes the merge.
+    s.undo_last(now()).unwrap();
+    assert_eq!(s.graph(), &before);
+    assert_eq!(s.log().decisions().len(), 2);
+}
