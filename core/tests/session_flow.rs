@@ -452,6 +452,72 @@ fn guards_use_the_graph_not_the_card_kind() {
     assert!(s.log().decisions().is_empty());
 }
 
+struct Pc(scissors_core::tasks::queue::Precondition);
+impl scissors_core::tasks::queue::PreconditionCheck for Pc {
+    fn check(&self, _: &scissors_core::tasks::Task) -> scissors_core::tasks::queue::Precondition {
+        self.0
+    }
+}
+
+/// Cut Greg, start processing, claim his delete (now Running), then undo.
+fn cut_greg_undo_while_running() -> (
+    scissors_core::Session<MemoryLogStore>,
+    scissors_core::tasks::TaskId,
+) {
+    use scissors_core::tasks::queue::{ClaimOutcome, Precondition};
+    let mut s = demo_session();
+    let greg = card_named(&s, "Greg Hollis");
+    s.decide(&greg, cut(), now()).unwrap();
+    let dev = DeviceId("iphone".into());
+    let plan = s.queue().start_processing(&dev);
+    assert_eq!(plan.background.len(), 1);
+    let id = plan.background[0].clone();
+    assert_eq!(
+        s.queue()
+            .claim_and_check(&id, &dev, &Pc(Precondition::Ok))
+            .unwrap(),
+        ClaimOutcome::Run
+    );
+    s.undo_last(now()).unwrap();
+    (s, id)
+}
+
+#[test]
+fn undo_while_delete_runs_then_success_restores_the_contact() {
+    let (mut s, id) = cut_greg_undo_while_running();
+    s.queue().on_success(&id).unwrap();
+    let gid = RecordId("contacts:greg".into());
+    assert!(s.queue().tasks().iter().any(|t| matches!(
+        &t.kind,
+        TaskKind::RestoreContact { record } if *record == gid
+    ) && t.state == TaskState::Pending));
+    assert_eq!(s.queue().pending_count(), 1);
+}
+
+#[test]
+fn undo_while_delete_runs_then_unknown_outcome_is_not_reoffered() {
+    use scissors_core::tasks::queue::{ClaimOutcome, Precondition};
+    use scissors_core::tasks::TaskError;
+    let (mut s, id) = cut_greg_undo_while_running();
+    s.queue()
+        .on_error(&id, TaskError::UnknownOutcome, now(), 0.0)
+        .unwrap();
+    let dev = DeviceId("iphone".into());
+    let plan = s.queue().start_processing(&dev);
+    assert!(!plan.background.contains(&id));
+    assert!(s
+        .queue()
+        .due_retries(scissors_core::time::Timestamp(i64::MAX))
+        .is_empty());
+    // The re-check finds Greg still there: the delete never happened.
+    let out = s
+        .queue()
+        .claim_and_check(&id, &dev, &Pc(Precondition::Ok))
+        .unwrap();
+    assert_eq!(out, ClaimOutcome::Undone);
+    assert_eq!(s.queue().pending_count(), 0);
+}
+
 #[test]
 fn absorb_os_joined_merges_nodes() {
     let mut s = demo_session();

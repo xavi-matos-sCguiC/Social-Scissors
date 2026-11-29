@@ -489,7 +489,10 @@ mod tests {
         // Without a report, the bot still gets the block-or-report link-out.
         let g = g_masto_bot();
         let t = tasks_for(&cut_dec(), &node_card("m"), &g, now());
-        assert_eq!(labels(&t, &g), vec!["Block or report on Mastodon".to_string()]);
+        assert_eq!(
+            labels(&t, &g),
+            vec!["Block or report on Mastodon".to_string()]
+        );
     }
     #[test]
     fn suspected_bot_gets_block_or_report() {
