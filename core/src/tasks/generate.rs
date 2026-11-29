@@ -126,6 +126,13 @@ fn cut(
             Source::Network(Network::WhatsApp) => {}
             Source::Network(net) => {
                 let net = *net;
+                // These networks take the report through their API (§7), so the
+                // link-out must not ask the user to report a second time.
+                let api_report = report
+                    && matches!(
+                        net,
+                        Network::Telegram | Network::Bluesky | Network::Mastodon
+                    );
                 let mut action = None;
                 if net == Network::Telegram {
                     out.push(
@@ -143,7 +150,7 @@ fn cut(
                         TaskMode::Background,
                     );
                 } else if let Some(mut a) = removal_action(net, rec) {
-                    if bot && !rec.is_group {
+                    if bot && !rec.is_group && !api_report {
                         a = LinkOutAction::BlockOrReport;
                     }
                     action = Some(a);
@@ -158,10 +165,7 @@ fn cut(
                     );
                 }
                 if report {
-                    if matches!(
-                        net,
-                        Network::Telegram | Network::Bluesky | Network::Mastodon
-                    ) {
+                    if api_report {
                         out.push(
                             TaskKind::ApiReport {
                                 record: rid.clone(),
@@ -455,6 +459,37 @@ mod tests {
                 ..
             }
         ) && x.mode == TaskMode::Background));
+    }
+    #[test]
+    fn api_reported_bot_is_not_also_asked_to_report() {
+        let d = dec(
+            &node_card("m"),
+            Action::Cut {
+                confirmed: true,
+                report: true,
+                already_removed_on: None,
+            },
+        );
+        for (g, net) in [
+            (g_masto_bot(), "Mastodon"),
+            (one_node(vec![bot_rec("b1", Network::Bluesky)]), "Bluesky"),
+        ] {
+            let t = tasks_for(&d, &node_card("m"), &g, now());
+            assert_eq!(labels(&t, &g)[0], format!("Unfollow on {net}"));
+            assert_eq!(t.len(), 2);
+            assert!(matches!(t[1].kind, TaskKind::ApiReport { .. }));
+            assert!(!t.iter().any(|x| matches!(
+                x.kind,
+                TaskKind::LinkOut {
+                    action: LinkOutAction::BlockOrReport | LinkOutAction::Report,
+                    ..
+                }
+            )));
+        }
+        // Without a report, the bot still gets the block-or-report link-out.
+        let g = g_masto_bot();
+        let t = tasks_for(&cut_dec(), &node_card("m"), &g, now());
+        assert_eq!(labels(&t, &g), vec!["Block or report on Mastodon".to_string()]);
     }
     #[test]
     fn suspected_bot_gets_block_or_report() {
