@@ -628,23 +628,52 @@ impl<S: LogStore> Session<S> {
         for (_, new) in r.updated {
             self.graph.insert_record(new);
         }
-        for c in r.cards {
-            let key = card_ref(&c);
-            // A re-read that reports a situation already on an open card, or
-            // one whose decision is still being carried out, is the same occurrence.
+        let mut new_cards: Vec<Card> = vec![];
+        {
             let latest = self.latest_by_card();
-            let live = |v: &Card| {
+            // Is an earlier card for the same situation still standing for it?
+            let covers = |v: &Card| {
                 let d = latest.get(&card_ref(v)).copied();
-                is_open(d) || d.is_some_and(|d| self.queue.has_unfinished(&d.id))
+                // Open, or its decision is still being carried out.
+                if is_open(d) || d.is_some_and(|d| self.queue.has_unfinished(&d.id)) {
+                    return true;
+                }
+                let Some(d) = d else { return false };
+                match v {
+                    // A restore or let go settles a disappearance: a later
+                    // one is a new occurrence (§6.7).
+                    Card::Verification {
+                        kind:
+                            VerificationKind::Disappeared { .. }
+                            | VerificationKind::MassDisappearance { .. },
+                        ..
+                    } => false,
+                    // Cut again removes it, so coming back again is new; Keep
+                    // leaves it in place.
+                    Card::Verification {
+                        kind: VerificationKind::Reappeared,
+                        ..
+                    } => !matches!(d.action, Action::Cut { .. }),
+                    // Keep one, keep both or separate leave the records as they
+                    // are, and every re-read reports the same conflict again.
+                    _ => true,
+                }
             };
-            let known = self
-                .verifications
-                .iter()
-                .any(|v| card_ref(v) == key || (same_verification(v, &c) && live(v)));
-            if !known {
-                self.verifications.push(c);
+            for c in r.cards {
+                let key = card_ref(&c);
+                let known = self
+                    .verifications
+                    .iter()
+                    .any(|v| card_ref(v) == key || (same_verification(v, &c) && covers(v)))
+                    || new_cards
+                        .iter()
+                        .any(|v| card_ref(v) == key || same_verification(v, &c));
+                if !known {
+                    new_cards.push(c);
+                }
             }
         }
+        self.verifications.extend(new_cards);
         // OS-joined contacts (§6.7) are one person: their nodes join.
         for group in r.os_joined {
             let mut nodes: Vec<NodeId> = vec![];

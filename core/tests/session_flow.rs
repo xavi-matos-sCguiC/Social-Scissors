@@ -1100,3 +1100,57 @@ fn undone_delete_running_at_restart_then_verified_gone_is_restored() {
     // Greg stays in the graph while his restore is queued.
     assert!(s.graph().record(&gid).is_some());
 }
+
+fn conflict_on(rec: &str, at: scissors_core::time::Timestamp) -> Card {
+    Card::Verification {
+        kind: VerificationKind::ConflictingEdit,
+        records: vec![RecordId(rec.into())],
+        at,
+    }
+}
+
+#[test]
+fn a_decided_conflict_is_not_reraised_by_the_next_reread() {
+    let mut s = demo_session();
+    let c = conflict_on("contacts:sam", now());
+    s.absorb(cards_only(vec![c.clone()]));
+    s.decide(&c, Action::KeepBoth, now()).unwrap();
+    s.absorb(cards_only(vec![conflict_on(
+        "contacts:sam",
+        now().plus_secs(3600),
+    )]));
+    assert!(verification_cards(&s).is_empty());
+}
+
+#[test]
+fn a_card_reported_twice_in_one_reread_is_one_card() {
+    let mut s = demo_session();
+    s.absorb(cards_only(vec![
+        conflict_on("contacts:sam", now()),
+        conflict_on("contacts:sam", now().plus_secs(1)),
+    ]));
+    assert_eq!(verification_cards(&s).len(), 1);
+}
+
+#[test]
+fn reappearing_again_after_a_second_cut_is_a_new_card() {
+    let mut s = demo_session();
+    let back = |at| Card::Verification {
+        kind: VerificationKind::Reappeared,
+        records: vec![RecordId("contacts:greg".into())],
+        at,
+    };
+    let first = back(now());
+    s.absorb(cards_only(vec![first.clone()]));
+    s.decide(&first, cut_confirmed(), now()).unwrap();
+    s.absorb(Reconciliation {
+        added: vec![],
+        updated: vec![],
+        verified_cuts: vec![RecordId("contacts:greg".into())],
+        cards: vec![],
+        os_joined: vec![],
+    });
+    let second = back(now().plus_secs(30 * DAY));
+    s.absorb(cards_only(vec![second.clone()]));
+    assert_eq!(verification_cards(&s), vec![second]);
+}
