@@ -116,7 +116,8 @@ fn undo_restores_merged_graph_exactly() {
     assert_ne!(s.graph(), &before);
     s.undo_last(now()).unwrap();
     assert_eq!(s.graph(), &before);
-    let last = s.log().decisions().last().unwrap();
+    let decisions = s.log().decisions();
+    let last = decisions.last().unwrap();
     assert!(last.undoes.is_some());
     assert_eq!(last.action, Action::SamePerson(MergeResolution::SoftLink));
 }
@@ -354,7 +355,7 @@ fn undo_after_reopen_is_refused() {
         undoes: None,
     };
     let store = MemoryLogStore {
-        entries: vec![serde_json::to_vec(&d).unwrap()],
+        entries: vec![serde_json::to_vec(&serde_json::json!({"v": 1, "d": d})).unwrap()],
         fail_next: false,
     };
     let mut s = demo_session_with(store);
@@ -380,7 +381,7 @@ fn undo_after_reopen_still_works_without_graph_effect() {
         undoes: None,
     };
     let store = MemoryLogStore {
-        entries: vec![serde_json::to_vec(&d).unwrap()],
+        entries: vec![serde_json::to_vec(&serde_json::json!({"v": 1, "d": d})).unwrap()],
         fail_next: false,
     };
     let mut s = demo_session_with(store);

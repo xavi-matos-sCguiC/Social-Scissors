@@ -629,7 +629,7 @@ impl<S: LogStore> Session<S> {
             .iter()
             .rev()
             .find(|d| d.undoes.is_none() && !undone.contains(&d.id))
-            .cloned()
+            .map(|d| (*d).clone())
             .ok_or(SessionError::NothingToUndo)?;
         // Snapshots live in memory: without one, the graph effect can't be reversed.
         if has_graph_effect(&last.action) && !self.undo.contains_key(&last.id) {
