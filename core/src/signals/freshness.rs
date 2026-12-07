@@ -201,7 +201,7 @@ mod tests {
         let mut r = net(Network::Telegram, "t1");
         r.last_interaction = Some(at);
         let b = g.insert_record(r);
-        g.merge(&[a, b]);
+        g.merge(&[a, b]).unwrap();
         g
     }
     fn with_answer(mut g: Graph, f: FrequencyAnswer, at: i64) -> Graph {
@@ -287,7 +287,7 @@ mod tests {
         let a = g.insert_record(contact("c1"));
         let b = g.insert_record(net(Network::Telegram, "t1"));
         let c = g.insert_record(net(Network::Bluesky, "b1"));
-        g.merge(&[a, b, c]);
+        g.merge(&[a, b, c]).unwrap();
         assert_eq!(
             freshness(&g, &n(), now()),
             Freshness::Fresh(FreshReason::ManyNetworks(3))

@@ -334,7 +334,7 @@ mod tests {
     fn one_node(recs: Vec<Record>) -> Graph {
         let mut g = Graph::default();
         let nodes: Vec<NodeId> = recs.into_iter().map(|r| g.insert_record(r)).collect();
-        g.merge(&nodes);
+        g.merge(&nodes).unwrap();
         g
     }
     fn node_card(_name: &str) -> Card {

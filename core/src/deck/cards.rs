@@ -314,7 +314,7 @@ pub(crate) mod tests {
         assert_eq!(t(&g, &nb), "Ann Lee");
         assert_eq!(t(&g, &ne), "e@x.org");
         assert_eq!(t(&g, &nu), "Unknown");
-        let m = g.merge(&[na, nb]);
+        let m = g.merge(&[na, nb]).unwrap();
         assert_eq!(t(&g, &m), "Ann Lee");
     }
     #[test]

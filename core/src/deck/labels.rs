@@ -177,7 +177,7 @@ mod tests {
         assert_eq!(labels(&c, &g).down, "Check in Contacts");
         let a = g.insert_record(blank(Source::Contacts(acct()), "c2"));
         let b = g.insert_record(blank(Source::Network(Network::Telegram), "t2"));
-        let m = g.merge(&[a, b]);
+        let m = g.merge(&[a, b]).unwrap();
         let c = Card::Node {
             node: m,
             kind: CardKind::Fresh,

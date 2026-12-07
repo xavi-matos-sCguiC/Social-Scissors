@@ -15,7 +15,7 @@ use crate::deck::cards::{
     card_ref, classify_node, same_verification, Card, CardKind, CardRef, VerificationKind,
 };
 use crate::deck::labels::{labels, DirectionLabels};
-use crate::graph::Graph;
+use crate::graph::{Graph, GraphError};
 use crate::guards::{guard_for, BreakKind, Guard, GuardSession};
 use crate::integrity::Reconciliation;
 use crate::model::{Answer, DeviceId, Node, NodeId, Record, RecordId, Source};
@@ -47,6 +47,9 @@ pub enum SessionError {
     CannotUndoGraphChanged,
     #[error("this decision doesn't fit the card: {0}")]
     InvalidDecision(InvalidDecision),
+    /// A graph change was refused. `decide` validates first, so this should be unreachable.
+    #[error(transparent)]
+    Graph(#[from] GraphError),
 }
 
 /// Why `decide` refused a decision. Nothing is logged for a refused decision.
@@ -371,7 +374,12 @@ impl<S: LogStore> Session<S> {
     }
 
     /// Applies a recorded decision's graph effect and returns what it replaced.
-    fn apply_graph_effect(&mut self, c: &Card, a: &Action, now: Timestamp) -> Option<UndoInfo> {
+    fn apply_graph_effect(
+        &mut self,
+        c: &Card,
+        a: &Action,
+        now: Timestamp,
+    ) -> Result<Option<UndoInfo>, GraphError> {
         let structural = |snap| UndoInfo::Structural {
             snap,
             generation: self.generation,
@@ -385,10 +393,10 @@ impl<S: LogStore> Session<S> {
                     .cloned()
                     .collect();
                 if nodes.is_empty() {
-                    return None;
+                    return Ok(None);
                 }
                 let undo = self.snapshot(&nodes, &[]);
-                let target = self.graph.merge(&nodes);
+                let target = self.graph.merge(&nodes)?;
                 let all: Vec<RecordId> = self
                     .graph
                     .node(&target)
@@ -396,7 +404,7 @@ impl<S: LogStore> Session<S> {
                     .unwrap_or_default();
                 match res {
                     MergeResolution::PlatformLink => {}
-                    MergeResolution::SoftLink => self.graph.add_soft_link(&target, all, now),
+                    MergeResolution::SoftLink => self.graph.add_soft_link(&target, all, now)?,
                     MergeResolution::Combine { chosen, keep_in } => {
                         let mut linked: Vec<RecordId> = all
                             .iter()
@@ -409,14 +417,16 @@ impl<S: LogStore> Session<S> {
                                     Some(Source::Contacts(acct)) if acct.id == keep_in.id)
                             });
                             linked.extend(kept.cloned());
-                            self.graph.add_soft_link(&target, linked, now);
+                            self.graph.add_soft_link(&target, linked, now)?;
                         }
                     }
                 }
-                Some(structural(undo))
+                Ok(Some(structural(undo)))
             }
             (Card::Node { node, .. }, Action::Answer(ans)) => {
-                let n = self.graph.node(node)?;
+                let Some(n) = self.graph.node(node) else {
+                    return Ok(None);
+                };
                 let undo = UndoInfo::Answer {
                     node: node.clone(),
                     records: n.records.clone(),
@@ -424,7 +434,7 @@ impl<S: LogStore> Session<S> {
                     prev: n.answer.clone(),
                 };
                 self.graph.set_answer(node, Some(ans.clone()));
-                Some(undo)
+                Ok(Some(undo))
             }
             (Card::Verification { records, .. }, Action::LetGo) => {
                 // remove_record also prunes soft links held on other nodes.
@@ -442,9 +452,9 @@ impl<S: LogStore> Session<S> {
                 for r in records {
                     self.graph.remove_record(r);
                 }
-                Some(structural(undo))
+                Ok(Some(structural(undo)))
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -587,7 +597,11 @@ impl<S: LogStore> Session<S> {
         self.log.append(d.clone())?;
 
         // 4. Graph effects, remembered for Undo.
-        if let Some(u) = self.apply_graph_effect(c, &d.action, now) {
+        // `validate` ran first, so a graph error here means a bug; surface it
+        // rather than panic across the FFI boundary.
+        let effect = self.apply_graph_effect(c, &d.action, now);
+        debug_assert!(effect.is_ok(), "graph effect failed after validation");
+        if let Some(u) = effect? {
             self.undo.insert(d.id.clone(), u);
         }
 
@@ -722,7 +736,10 @@ impl<S: LogStore> Session<S> {
                 }
             }
             if nodes.len() >= 2 {
-                self.graph.merge(&nodes);
+                // Every node was just looked up, so this cannot fail; if it
+                // ever does, skip the join rather than panic.
+                let merged = self.graph.merge(&nodes);
+                debug_assert!(merged.is_ok(), "os-joined nodes vanished: {merged:?}");
             }
         }
         for id in r.verified_cuts {
