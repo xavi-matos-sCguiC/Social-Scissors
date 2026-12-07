@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Social-Scissors Swipe Mockup</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE: calm, quick, a little playful — a tool you pick up for five minutes
+   IDEA: a stack of index cards on a desk, sorted into piles by flicking
+   PICTURE: the live card stack itself, with direction hints on each edge
+   COLOUR and TYPE: deep green ground, lime for keep, coral for cut, amber/blue tertiary; Inter Tight + Inter
+   LAYOUT: modest title, card stack centre, decision queue beside it (below on phones) */
+:root{color-scheme:light dark;--bg:light-dark(#00463c,#002a24);--ink:#f2fbe9;--card:light-dark(#ffffff,#13201d);--cink:light-dark(#122420,#e6f5c8);--muted:light-dark(#5a6b66,#9fb3ac);--line:light-dark(#e3ebe7,#24332f);--keep:#b9e769;--cut:#ff6f59;--merge:#ffc94d;--look:#7cc4ff}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif;overflow-x:clip;min-height:100vh}
+.band{padding:clamp(20px,3vw,40px) max(4vw,16px);max-width:1240px;margin:0 auto}
+h1{font:700 clamp(26px,3.4vw,38px)/1.05 "Inter Tight",Inter,sans-serif;margin:0 0 6px;text-wrap:balance}
+.sub{margin:0;color:#cfe6d9;max-width:62ch}
+.wrap{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:28px;margin-top:22px;align-items:start}
+.stage{--hw:clamp(58px,14vw,128px);position:relative;height:580px;display:grid;place-items:center}
+.hint{position:absolute;font:600 13px/1.25 Inter;color:#cfe6d9;display:flex;align-items:center;gap:6px;pointer-events:none;white-space:normal;overflow-wrap:normal;word-break:normal}
+.hint>span{min-width:0}.hint i{font-style:normal;flex:none;line-height:1}
+.hint svg{flex:none}.hint .t{display:grid;gap:1px}.hint small{font-weight:500;color:#a9cdbf;font-size:11.5px}.h-d{text-align:left}.hint b{flex:none;display:inline-block;width:10px;height:10px;border-radius:50%}
+.h-l{left:0;top:50%;transform:translateY(-50%);width:var(--hw)}.h-r{right:0;top:50%;transform:translateY(-50%);width:var(--hw);justify-content:flex-end;text-align:right}.h-d{align-items:flex-start}.h-d b,.h-d i{margin-top:3px}
+.h-u,.h-d{left:50%;transform:translateX(-50%);max-width:calc(100% - 2*var(--hw));justify-content:center}.h-u{top:0}.h-d{bottom:0}
+.deck{position:relative;width:min(360px,calc(100% - 2*var(--hw) - 12px));height:460px}
+.card{position:absolute;inset:0;background:var(--card);color:var(--cink);border-radius:20px;box-shadow:0 18px 40px rgba(0,0,0,.28);padding:22px;display:flex;flex-direction:column;gap:14px;touch-action:none;user-select:none;cursor:grab;transition:transform .25s ease,opacity .25s ease}
+.card.back{transform:translateY(12px) scale(.96);opacity:.7;pointer-events:none}
+.card.drag{transition:none;cursor:grabbing}
+.stamp{position:absolute;top:18px;right:18px;font:700 15px "Inter Tight";padding:4px 10px;border-radius:8px;border:2px solid;opacity:0}
+.top{display:flex;gap:14px;align-items:center}
+.av{width:64px;height:64px;border-radius:50%;display:grid;place-items:center;font:700 22px "Inter Tight";color:#fff;flex:none}
+.nm{font:700 22px/1.15 "Inter Tight";overflow-wrap:anywhere}.hd{color:var(--muted);font-size:14px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{font-size:12.5px;font-weight:600;padding:3px 9px;border-radius:99px;background:light-dark(#eef4f1,#1d2c28)}
+dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:6px 12px;font-size:14px}
+dt{color:var(--muted)}dd{margin:0;font-weight:500}
+.flag{font-size:13.5px;padding:8px 10px;border-radius:10px;background:light-dark(#fff3e0,#3a2a12);color:light-dark(#7a4a00,#ffd48a)}
+.flag.bot{background:light-dark(#ffe9e5,#3a1a15);color:light-dark(#9b2a17,#ffb3a6)}
+.btns{display:flex;justify-content:center;gap:12px;margin-top:6px;flex-wrap:wrap}
+button{display:inline-flex;align-items:center;gap:6px;font:600 14px Inter;border:0;border-radius:12px;min-height:44px;padding:0 16px;cursor:pointer;color:#0b1f1a}
+button:focus-visible{outline:3px solid #fff;outline-offset:2px}
+.b-cut{background:var(--cut)}.b-keep{background:var(--keep)}.b-merge{background:var(--merge)}.b-look{background:var(--look)}
+.b-ghost{background:transparent;color:var(--ink);border:1.5px solid #5f8f82}
+aside{background:rgba(255,255,255,.07);border-radius:16px;padding:18px}
+aside h2{font:700 18px "Inter Tight";margin:0 0 4px}
+.cnt{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:12px 0}
+.cnt div{background:rgba(0,0,0,.18);border-radius:10px;padding:8px 4px;text-align:center;font-size:12px}
+.cnt strong{display:block;font:700 20px "Inter Tight"}
+ol{list-style:none;margin:0;padding:0;display:grid;gap:8px;max-height:460px;overflow:auto}
+li{font-size:14px;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,.18);display:grid;gap:6px}
+li.cur{outline:2px solid #e6f5c8}
+.qh{display:flex;justify-content:space-between;gap:8px}.qh span:last-child{font-weight:600;text-align:right;max-width:58%}
+.tk{display:grid;grid-template-columns:18px 1fr;gap:4px 8px;align-items:center;font-size:13px;color:#d6eadf}
+.tk .st{width:16px;height:16px;display:grid;place-items:center;font-size:12px}
+.tk .ub{grid-column:2;display:flex;gap:5px;flex-wrap:wrap}
+.tk .ub button{min-height:34px;font-size:12px;padding:0 8px;border-radius:9px;gap:4px}.tk .ub .b-ghost{border:0;text-decoration:underline;padding:0 4px}
+.tk small{grid-column:2;color:#a9cdbf;font-size:12px}
+.spin{width:14px;height:14px;border-radius:50%;border:2px solid rgba(230,245,200,.3);border-top-color:#e6f5c8;animation:sp .8s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+.ok{color:var(--keep);font-weight:700}.wait{color:#ffd48a}.skip{color:#a9cdbf}
+.ring{width:12px;height:12px;border-radius:50%;border:2px solid #7fa597}
+.proc{width:100%;justify-content:center;background:#e6f5c8;margin:4px 0 10px}
+.proc:disabled{opacity:.5;cursor:default}
+.legend{display:flex;flex-wrap:wrap;gap:10px;font-size:12px;color:#a9cdbf;margin-bottom:10px}
+@media(prefers-reduced-motion:reduce){.spin{animation-duration:3s}}
+.empty{color:#cfe6d9;font-size:14px}
+.note{font-size:13px;color:#a9cdbf;margin-top:14px}
+.res{margin-top:auto;display:grid;gap:8px;padding:10px;border-radius:12px;background:light-dark(#e8f4ff,#14283a);font-size:13px;color:light-dark(#164a73,#b9dcff)}.b-res{background:transparent;color:inherit;border:1.5px solid currentColor;justify-content:flex-start;min-height:40px;font-size:13.5px}.b-res[aria-pressed=true]{background:#1f7bc2;color:#fff;border-color:#1f7bc2}.res small{font-size:12px;opacity:.85}
+.batch{position:absolute;top:34px;left:50%;transform:translateX(-50%);font-size:12px;color:#a9cdbf;white-space:nowrap}
+.modal{position:absolute;inset:0;display:grid;place-items:center;background:rgba(0,30,25,.55);z-index:5;border-radius:16px}
+.modal[hidden]{display:none}
+.mbox{width:min(330px,92%);background:var(--card);color:var(--cink);border-radius:18px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,.4);display:grid;gap:12px;text-align:center}
+.mbox h3{margin:0;font:700 20px/1.15 "Inter Tight"}.mbox p{margin:0;font-size:14.5px;color:var(--muted)}
+.mbox .row{display:grid;gap:8px}.mbox button{justify-content:center}
+.mbox .b-ghost{color:var(--cink);border-color:var(--line)}
+.shake{animation:shake .5s cubic-bezier(.36,.07,.19,.97)}
+@keyframes shake{10%,90%{transform:translateX(-2px)}20%,80%{transform:translateX(4px)}30%,50%,70%{transform:translateX(-8px)}40%,60%{transform:translateX(8px)}}
+.rows{display:grid;gap:8px}.row1{display:flex;gap:10px;align-items:center;padding:8px 10px;border-radius:12px;background:light-dark(#f4f8f6,#1a2824);font-size:13px}.row1 b{font:700 14.5px "Inter Tight"}.row1 .hd{font-size:12px}
+.acct .box{width:18px;height:18px;border-radius:5px;border:2px solid #7fa597;flex:none;margin-top:2px}
+.acct[aria-pressed=true] .box{background:#0d7680;border-color:#0d7680;box-shadow:inset 0 0 0 3px light-dark(#f2f5f4,#1d2c28)}
+.choices{display:grid;grid-template-columns:1fr 1fr;gap:10px;text-align:left}
+.choice{display:grid;align-content:start;gap:6px;padding:14px;border-radius:14px;background:light-dark(#f2f5f4,#1d2c28);color:var(--cink);border:1.5px solid var(--line);min-height:0;font-weight:400;font-size:13px;line-height:1.35}
+.choice b{font:700 15px/1.2 "Inter Tight"}.choice small{color:var(--muted);font-size:12px}.choice .ci{font-size:20px;line-height:1}
+.choice:hover,.choice:focus-visible{border-color:#7fa597}
+.accts{display:grid;gap:8px;text-align:left}
+.acct{display:flex;gap:10px;align-items:flex-start;text-align:left;padding:12px;border-radius:12px;background:light-dark(#f2f5f4,#1d2c28);color:var(--cink);border:1.5px solid var(--line);font-weight:400;font-size:13px;min-height:0}
+.acct .at{display:grid;gap:2px}.acct b{font:700 14.5px "Inter Tight"}.acct small{color:var(--muted);font-size:12px}
+.acct .rad{width:18px;height:18px;border-radius:50%;border:2px solid #7fa597;flex:none;margin-top:2px}
+.acct[aria-pressed=true]{border-color:#0d7680}.acct[aria-pressed=true] .rad{border:6px solid #0d7680}
+.go{justify-content:center}.b-next{background:#0d7680;color:#fff}.go:disabled{opacity:.45;cursor:default}
+.cancel{justify-content:center;color:var(--cink);border-color:var(--line)}
+.mbox:has(.choices){width:min(440px,94%)}
+@media(max-width:600px){.choices{grid-template-columns:1fr}}
+.pulse{animation:pulse .6s cubic-bezier(.34,1.3,.64,1)}
+@keyframes pulse{0%{transform:scale(.92)}35%{transform:scale(1.1)}65%{transform:scale(.95)}100%{transform:scale(1)}}
+@media(prefers-reduced-motion:reduce){.shake,.pulse{animation:none}}
+.opts{display:flex;flex-wrap:wrap;gap:6px}
+.opt{min-height:34px;padding:0 11px;font-size:13px;border-radius:99px;background:light-dark(#eef4f1,#1d2c28);color:var(--cink)}
+.opt.sm{min-height:30px;font-size:12px;padding:0 9px}
+.opt[aria-pressed=true]{background:#0d7680;color:#fff}
+.save:disabled{opacity:.45;cursor:default}
+.card.ask{overflow-y:auto;gap:10px}.ask .save{position:sticky;bottom:0;flex:none;box-shadow:0 -8px 12px var(--card)}
+@media(max-width:600px){.card.ask{gap:8px}.ask .opts{gap:5px}.ask .opt{min-height:30px;font-size:12px;padding:0 9px}.ask .opt.sm{min-height:28px;font-size:11.5px;padding:0 8px}.ask .top svg,.ask .top .av{width:44px!important;height:44px!important}.ask .nm{font-size:17px!important}.ask .askq{font-size:14.5px!important}}
+.done{text-align:center;color:var(--cink)}
+@media(max-width:820px){.wrap{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){.h-l b,.h-r b{display:none}.stage{--hw:62px;height:640px;margin-inline:calc(-1*max(4vw,16px) + 6px)}.hint{font-size:12px;gap:4px}.hint small{font-size:11px}.deck{height:500px}.card{padding:14px;gap:10px}.pairgrid>div{padding:10px 4px!important;gap:6px!important}.pairgrid .chip{font-size:11.5px;padding:2px 7px}.nm{font-size:19px}dl{font-size:13px;gap:4px 8px}.flag{font-size:12.5px}.card .av,.card svg{max-width:52px;max-height:52px}}
+@media(prefers-reduced-motion:reduce){.card{transition:none}}
+</style></head><body>
+<div class="band">
+  <h1>Duplicates first, then one card at a time</h1>
+  <p class="sub">Drag the card, use the buttons, or press the arrow keys. The labels change with the card: a possible duplicate asks "same person?" before anything else. Nothing is deleted until you process the queue.</p>
+  <div class="wrap">
+    <div>
+      <div class="stage">
+        <div class="hint h-u" id="hu"></div>
+        <div class="hint h-l" id="hl"></div>
+        <div class="hint h-r" id="hr"></div>
+        <div class="hint h-d" id="hd"></div>
+        <div class="deck" id="deck"></div>
+        <div class="batch" id="batch"></div>
+        <div class="modal" id="modal" hidden><div class="mbox" id="mbox"></div></div>
+      </div>
+      <div class="btns">
+        <button class="b-cut" data-a="cut" id="bcut"></button>
+        <button class="b-merge" data-a="merge" id="bmerge"></button>
+        <button class="b-look" data-a="look" id="blook"></button>
+        <button class="b-keep" data-a="keep" id="bkeep"></button>
+        <button class="b-ghost" id="undo">Undo</button>
+      </div>
+    </div>
+    <aside>
+      <h2>Decision queue</h2>
+      <div class="cnt" id="cnt"></div>
+      <button class="proc" id="proc"></button>
+      <div class="legend"><span>○ runs on its own</span><span>Buttons: needs you</span></div>
+      <ol id="q"></ol>
+      <p class="note">Sample people and accounts, made up for this mockup. Possible duplicates come first; merging people who sit in two or more contact accounts asks whether to keep both copies or combine them. After a check, the card comes back for a normal decision; if you already removed them there, a cut just verifies it at the next sync. "Process queue" starts everything that runs on its own at once, then walks you through the steps that need you, one at a time. Each batch mixes likely cuts with people you know (the design now uses batches of 10); try cutting Marco. Contacts with no interaction data ask how often you contact them first. Keeping a suspected bot asks you to confirm. Checking a Contacts-only card verifies it right away. Avatars are drawn stand-ins for real profile photos.</p>
+    </aside>
+  </div>
+</div>
+<script>
+{
+const F={dana:{bg:"#cfe8df",skin:"#e8b892",hair:"#3b2416",style:"long",shirt:"#2e7d6b"},marco:{bg:"#ffe2b8",skin:"#b97a4e",hair:"#1d1b1a",style:"short",beard:true,shirt:"#c27c0e"},sam:{bg:"#dfe6ff",skin:"#6b4630",hair:"#111",style:"short",shirt:"#3d5bd9"},priya:{bg:"#f3dcef",skin:"#a8714f",hair:"#141010",style:"long",shirt:"#8a3e86"},ana:{bg:"#ffd9d0",skin:"#d9a47e",hair:"#7a3b12",style:"long",shirt:"#d2412b"},lena:{bg:"#e3f0ff",skin:"#f0c9a6",hair:"#1b1b1b",style:"long",shirt:"#3d8bd9"},tomas:{bg:"#fff0c7",skin:"#c48a5c",hair:"#3a2a1d",style:"short",shirt:"#4c8a10"},rosa:{bg:"#fde2ef",skin:"#c98f6b",hair:"#2b1a12",style:"long",shirt:"#b5179e"},andre:{bg:"#ffe8d6",skin:"#e0b48c",hair:"#141414",style:"short",shirt:"#264653"},ellie:{bg:"#dff5e8",skin:"#e9bb98",hair:"#a0522d",style:"long",shirt:"#0d7680"},grace:{bg:"#e9e2ff",skin:"#f3d2b5",hair:"#2a1a12",style:"short",shirt:"#7a4fc2"}};
+const DA={face:F.dana,n:"Dana Whitfield",h:"Contacts · Facebook · LinkedIn",dest:"Facebook",nets:["Phone contact","Facebook","LinkedIn"],last:"Texted Mar 2021",mut:"14 mutual friends",how:"Added at a 2019 conference"};
+const DB={face:F.dana,n:"Dana W.",h:"Instagram @danaw_photos",dest:"Instagram",nets:["Instagram"],last:"Never messaged",mut:"9 mutual followers",how:"Followed you in 2020"};
+const AK1={face:F.andre,n:"Andre Kim",h:"Contacts · Google (personal)",acct:"Google (personal)",acctNote:"Also in Gmail and your Android devices",holds:"3 numbers · photo · edited Oct 2",dest:"Contacts",nets:["Phone contact"],last:"Texted Nov 2026",mut:"Shares 2 Discord servers",how:"Friend since 2015"};
+const AK2={face:F.andre,n:"Andre Kim",h:"Contacts · Exchange (work)",acct:"Exchange (work)",acctNote:"Also in Outlook and your work devices",holds:"1 number · edited 2023",dest:"Contacts",nets:["Phone contact"],last:"Email Oct 2026",mut:"Same team",how:"Coworker since 2023"};
+const RD1={face:F.rosa,n:"Rosa Delgado",h:"Contacts · iCloud",acct:"iCloud",acctNote:"Also on your Mac and iPad",holds:"2 numbers · photo · birthday · edited Nov 12",dest:"Contacts",nets:["Phone contact"],last:"FaceTime Nov 2026",mut:"Family group chat",how:"Cousin"};
+const RD2={face:F.rosa,n:"Rosa Delgado",h:"Contacts · Google (personal)",acct:"Google (personal)",acctNote:"Also in Gmail and your Android devices",holds:"1 number · email · edited 2021",dest:"Contacts",nets:["Phone contact"],last:"Email 2021",mut:"Shared Google Photos album",how:"Cousin"};
+const RD3={face:F.rosa,n:"R. Delgado",h:"Contacts · Exchange (work)",acct:"Exchange (work)",acctNote:"Also in Outlook and your work devices",holds:"1 number · company · edited 2024",dest:"Contacts",nets:["Phone contact"],last:"Meeting invite Mar 2024",mut:"Vendor contact",how:"Supplier at work since 2024"};
+const SA={face:F.sam,n:"Sam Okafor",h:"Contacts · +1 (555) 013-7781",dest:"Contacts",nets:["Phone contact"],last:"Texted Sep 2025",mut:"No social match",how:"Contact since 2017"};
+const SB={face:F.sam,n:"samo_k",h:"Snapchat · display name “Sam O.”",dest:"Snapchat",nets:["Snapchat"],last:"Snap Jul 2025",mut:"Found by phone number",how:"Added you in 2018"};
+const people=[
+ {pair:[DA,DB],n:"Dana Whitfield + Dana W.",why:"Same profile photo · 9 shared connections · similar name"},
+ {pair:[SA,SB],n:"Sam Okafor + samo_k",why:"Same phone number on both accounts · same photo"},
+ {pair:[AK1,AK2],n:"Andre Kim (2 accounts)",why:"Same name · same mobile number · in two of your contact accounts"},
+ {pair:[RD1,RD2,RD3],n:"Rosa Delgado (3 accounts)",why:"Same mobile number in all three · same photo in two"},
+ {face:{kind:"default"},n:"crypto_gains_4u",h:"X @crypto_gains_4u",dest:"X",nets:["X"],last:"Never interacted",mut:"0 mutuals",how:"Followed you Aug 2026",flag:{t:"bot",m:"Bot signals: account 3 weeks old, 4,800 follows, 2 followers, default avatar."}},
+ {familiar:"You called him on Nov 21",face:F.marco,n:"Marco Rivera",h:"Contacts · Telegram · Discord",dest:"Telegram",nets:["Phone contact","Telegram","Discord"],last:"Call Nov 2026",mut:"Shares 3 Discord servers",how:"Contact since 2014"},
+ {face:F.priya,n:"Priya Natarajan",h:"LinkedIn · Technical Recruiter",dest:"LinkedIn",nets:["LinkedIn"],last:"Messaged Feb 2019",mut:"31 mutual connections",how:"Accepted her invite in 2019"},
+ {ask:true,goneOnCheck:true,n:"Plumber – Joe",h:"Contacts · +1 (555) 019-4410",dest:"Contacts",c:"#6b7c78",nets:["Phone contact"],last:"No interaction data on this device",mut:"No social match",how:"Saved from a flyer"},
+ {familiar:"You texted her yesterday",face:F.lena,n:"Lena Park",h:"Contacts · Instagram · WhatsApp",dest:"Instagram",nets:["Phone contact","Instagram"],last:"Texted yesterday",mut:"38 mutual followers",how:"College roommate, contact since 2012"},
+ {face:F.ana,n:"Ana Lucía",h:"Instagram @ana.lucia.offcial",dest:"Instagram",nets:["Instagram"],last:"Sent you a DM Oct 2026",mut:"2 mutual followers",how:"Followed you Oct 2026",flag:{t:"bot",m:"Possible impersonator: same name and photo as @ana.lucia, who you already follow. This account is 2 months old."}},
+ {face:{kind:"server"},n:"Retro Gaming Hangout",h:"Discord server · 1,240 members",dest:"Discord",nets:["Discord server"],last:"Last read 2023",mut:"2 friends still in it",how:"Joined 2021"},
+ {familiar:"You messaged him on Nov 25",face:F.tomas,n:"Tomás Reyes",h:"Contacts · Telegram · LinkedIn",dest:"Telegram",nets:["Phone contact","Telegram","LinkedIn"],last:"Telegram chat Nov 25",mut:"12 mutual connections",how:"Coworker since 2023"},
+ {face:{kind:"default"},n:"Unnamed contact",h:"Telegram · +1 (555) 010-4290",dest:"Telegram",nets:["Telegram"],last:"Never messaged",mut:"No mutual contacts",how:"Synced from Telegram in 2022",flag:{t:"dup",m:"No name saved, and you have never chatted."}},
+ {familiar:"You called her last week",face:F.grace,n:"Grace Liu",h:"Contacts · Facebook",dest:"Facebook",nets:["Phone contact","Facebook"],last:"Call Nov 20",mut:"22 mutual friends",how:"Neighbor, contact since 2019"},
+ {ask:true,face:F.ellie,n:"Ellie Brooks",h:"Contacts · iCloud",dest:"Contacts",nets:["Phone contact"],last:"No interaction data on this device",mut:"No social match",how:"Contact since 2016"},
+ {face:{kind:"sub"},n:"r/apartmenthunting",h:"Reddit community · 412k members",dest:"Reddit",nets:["Subreddit"],last:"Last visited Mar 2020",mut:"Joined while moving",how:"Subscribed 2020"}
+];
+{let n=0;people.forEach(p=>{if(!p.pair)p.slot=n++})}
+const EXT='<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>';
+function L(p){
+ if(!p)return {cut:"Cut",keep:"Keep",merge:"Later",look:"Check",lookSub:""};
+ if(p.pair)return {cut:"Different people",keep:"Same person · merge",merge:"Later",look:"Compare profiles",lookSub:p.pair[0].dest===p.pair[1].dest?`opens ${p.pair.length>2?'all':'both'} in ${p.pair[0].dest}, then resolve later`:`opens ${p.pair[0].dest} and ${p.pair[1].dest}, then resolve later`};
+ return {cut:p.nets[0].includes("server")||p.nets[0]==="Subreddit"?"Leave":"Cut",keep:"Keep",merge:"Later",look:`Check in ${p.dest}`,lookSub:`opens ${p.dest}, then resolve later`};
+}
+const isLocal=p=>!p.pair&&p.nets.length===1&&p.nets[0]==='Phone contact';
+const where=p=>p.pair?`${p.pair[0].dest} & ${p.pair[1].dest}`:p.dest;
+const col={verify:"#e6f5c8",cut:"var(--cut)",keep:"var(--keep)",pair:"var(--merge)",merge:"var(--merge)",look:"var(--look)"};
+const stampCol={cut:'#d2412b',keep:'#4c8a10',merge:'#b07800',look:'#1f7bc2'};
+let i=0;const q=[];const hist=[];let processing=false;let errors=0;let paused=false;
+const ACT={"Facebook":"Unfriend on Facebook","Instagram":"Unfollow on Instagram","LinkedIn":"Remove connection on LinkedIn","X":"Unfollow on X","Snapchat":"Remove friend on Snapchat","Discord":"Remove friend on Discord","Discord server":"Leave server in Discord","Subreddit":"Leave community on Reddit"};
+const DEST={"Discord server":"Discord","Subreddit":"Reddit"};
+function tasksFor(p,a){
+ const T=(mode,label,dest)=>({mode,label,dest,state:'pending'});
+ if(a==='keep'&&!p.pair)return isLocal(p)&&p.checked&&p.goneOnCheck?[T('bg','Restore to Contacts from backup')]:[T('bg','Mark as kept')];
+ if(a==='cut'&&isLocal(p)&&p.checked&&p.goneOnCheck)return [Object.assign(T('bg','Already removed from Contacts (verified)'),{state:'done'})];
+ if(a==='keep'&&p.pair)return [T('bg','Link both records as one person')];
+ if(a==='cut'&&p.pair)return [T('bg','Mark as different people')];
+ if(a==='cut'){const bot=p.flag&&p.flag.t==='bot';return p.nets.map(n=>n==='Phone contact'?T('bg','Delete from Contacts'):n==='Telegram'?T('bg','Delete Telegram contact'):(p.doneThere&&(DEST[n]||n)===p.dest)?T('bg','Verify removal on '+(DEST[n]||n)+' at next sync'):T('user',bot?('Block or report on '+(DEST[n]||n)):(ACT[n]||('Remove on '+n)),DEST[n]||n))}
+ return [];
+}
+const $=id=>document.getElementById(id);
+const deck=$('deck'),ql=$('q'),cnt=$('cnt');
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const ini=n=>n.split(/\s+/).filter(w=>/\p{L}/u.test(w[0])).map(w=>w[0]).join('').slice(0,2).toUpperCase()||'?';
+function avatar(p,sz){const f=p.face;const st=`width:${sz}px;height:${sz}px;border-radius:50%;flex:none;display:block;overflow:hidden`;
+ if(!f)return `<div class="av" style="background:${p.c};width:${sz}px;height:${sz}px;font-size:${sz*.34}px" title="No photo">${esc(ini(p.n))}</div>`;
+ if(f.kind==="default")return `<svg viewBox="0 0 64 64" style="${st}"><rect width="64" height="64" fill="#c9d1d4"/><circle cx="32" cy="25" r="11" fill="#eef1f2"/><path d="M10 64c2-15 11-22 22-22s20 7 22 22z" fill="#eef1f2"/></svg>`;
+ if(f.kind==="server")return `<svg viewBox="0 0 64 64" style="${st};border-radius:30%"><rect width="64" height="64" fill="#7a4fc2"/><rect x="12" y="23" width="40" height="20" rx="10" fill="#f6efff"/><rect x="19" y="31" width="9" height="3" fill="#5a2fb0"/><rect x="22" y="28" width="3" height="9" fill="#5a2fb0"/><circle cx="41" cy="30" r="2.4" fill="#ff6f59"/><circle cx="45" cy="35" r="2.4" fill="#ffc94d"/></svg>`;
+ if(f.kind==="sub")return `<svg viewBox="0 0 64 64" style="${st}"><rect width="64" height="64" fill="#ff7a3d"/><path d="M14 46V26l18-12 18 12v20z" fill="#fff4ec"/><rect x="27" y="34" width="10" height="12" fill="#ff7a3d"/><rect x="18" y="30" width="7" height="6" fill="#ffb98f"/><rect x="39" y="30" width="7" height="6" fill="#ffb98f"/></svg>`;
+ const hair=f.style==="long"?`<path d="M15 30c0-13 8-20 17-20s17 7 17 20v16h-6V30H21v16h-6z" fill="${f.hair}"/>`:`<path d="M19 26c0-9 6-14 13-14s13 5 13 14c-3-4-8-6-13-6s-10 2-13 6z" fill="${f.hair}"/>`;
+ const beard=f.beard?`<path d="M23 33c1 9 5 12 9 12s8-3 9-12c-2 3-5 4-9 4s-7-1-9-4z" fill="${f.hair}"/>`:'';
+ return `<svg viewBox="0 0 64 64" style="${st}"><rect width="64" height="64" fill="${f.bg}"/><path d="M8 64c3-13 12-19 24-19s21 6 24 19z" fill="${f.shirt}"/><rect x="27" y="38" width="10" height="9" fill="${f.skin}"/><ellipse cx="32" cy="29" rx="12" ry="13.5" fill="${f.skin}"/>${hair}${beard}<circle cx="27.5" cy="29" r="1.4" fill="#2a1d14"/><circle cx="36.5" cy="29" r="1.4" fill="#2a1d14"/><path d="M28.5 35.5q3.5 2.5 7 0" stroke="#7a3f2a" stroke-width="1.4" fill="none" stroke-linecap="round"/></svg>`}
+function cardHTML(p,back){return `<div class="card${back?' back':''}">
+ <div class="stamp" id="stamp"></div>
+ <div class="top">${avatar(p,64)}<div><div class="nm">${esc(p.n)}</div><div class="hd">${esc(p.h)}</div></div></div>
+ <div class="chips">${p.nets.map(x=>`<span class="chip">${esc(x)}</span>`).join('')}</div>
+ <dl>${p.answer?`<dt>You contact them</dt><dd>${esc(p.answer.f)}${p.answer.c.length?' · '+esc(p.answer.c.join(', ')):''}</dd>`:''}<dt>Last contact</dt><dd>${esc(p.last)}</dd><dt>In common</dt><dd>${esc(p.mut)}</dd><dt>How you met</dt><dd>${esc(p.how)}</dd></dl>
+ ${p.flag?`<div class="flag${p.flag.t==='bot'?' bot':''}">${esc(p.flag.m)}</div>`:''}
+ ${p.checked&&isLocal(p)?`<div class="res"><span>${p.goneOnCheck?'Checked just now: they are no longer in your Contacts. Cut needs nothing more. Keep restores them from the backup.':'Checked just now: still in your Contacts. Keep or cut as usual.'}</span></div>`:''}${p.checked&&!isLocal(p)?`<div class="res"><span>You checked them on ${esc(where(p))}. That doesn't decide anything; keep or cut as usual.</span><button class="b-res" data-res aria-pressed="${p.doneThere?'true':'false'}">${p.doneThere?'☑':'☐'} I already removed them on ${esc(where(p))}</button><small>${p.doneThere?'A cut will verify the removal at the next sync instead of opening '+esc(where(p))+'.':'If you cut, you\'ll be sent to '+esc(where(p))+' to do it.'}</small></div>`:''}
+</div>`}
+function pairHTML(p,back){const m=x=>`<div style="flex:1;display:grid;gap:8px;justify-items:center;align-content:start;text-align:center;padding:12px 6px;border-radius:14px;background:light-dark(#f4f8f6,#1a2824)">${avatar(x,56)}<div style="font:700 16px/1.15 'Inter Tight'">${esc(x.n)}</div><div class="hd" style="font-size:12.5px">${esc(x.h)}</div><div class="chips" style="justify-content:center">${x.nets.map(n=>`<span class="chip">${esc(n)}</span>`).join('')}</div><div class="hd" style="font-size:12.5px">${esc(x.last)}</div></div>`;
+ return `<div class="card${back?' back':''}"><div class="stamp" id="stamp"></div>
+ <div style="font:700 13px Inter;color:#b07800">Possible duplicate</div>
+ <div class="nm" style="font-size:20px">Same person?</div>
+ ${p.pair.length>2?`<div class="rows">${p.pair.map(x=>`<div class="row1">${avatar(x,40)}<div><b>${esc(x.n)}</b><div class="hd">${esc(x.h)}</div><div class="hd">${esc(x.last)}</div></div></div>`).join('')}</div>`:`<div class="pairgrid" style="display:flex;gap:8px">${m(p.pair[0])}${m(p.pair[1])}</div>`}
+ <div class="flag">${esc(p.why)}</div>
+ ${p.checked&&isLocal(p)?`<div class="res"><span>${p.goneOnCheck?'Checked just now: they are no longer in your Contacts. Cut needs nothing more. Keep restores them from the backup.':'Checked just now: still in your Contacts. Keep or cut as usual.'}</span></div>`:''}${p.checked&&!isLocal(p)?`<div class="res"><span>You checked them on ${esc(where(p))}. That doesn't decide anything; keep or cut as usual.</span><button class="b-res" data-res aria-pressed="${p.doneThere?'true':'false'}">${p.doneThere?'☑':'☐'} I already removed them on ${esc(where(p))}</button><small>${p.doneThere?'A cut will verify the removal at the next sync instead of opening '+esc(where(p))+'.':'If you cut, you\'ll be sent to '+esc(where(p))+' to do it.'}</small></div>`:''}</div>`}
+const FREQ=["This week","This month","A few times a year","Rarely","Never"];
+const CHAN=["Calls","Texts / iMessage","WhatsApp","Telegram","Email","In person","Social media DMs"];
+function askHTML(p,back){return `<div class="card ask${back?' back':''}" style="cursor:default">
+ <div class="top">${avatar(p,56)}<div><div class="nm" style="font-size:19px">${esc(p.n)}</div><div class="hd">${esc(p.h)}</div></div></div>
+ <div><div class="askq" style="font:700 16px/1.25 'Inter Tight'">How often do you actually contact ${esc(p.n)}?</div><div class="hd" style="font-size:12.5px">This device can't see your calls or messages, so only you know.</div></div>
+ <div class="opts" data-g="f">${FREQ.map(f=>`<button class="opt" data-v="${esc(f)}">${esc(f)}</button>`).join('')}</div>
+ <div style="font-size:13px;font-weight:600">How do you usually reach them? <span class="hd" style="font-weight:400">Pick any</span></div>
+ <div class="opts" data-g="c">${CHAN.map(c=>`<button class="opt sm" data-v="${esc(c)}">${esc(c)}</button>`).join('')}</div>
+ <button class="b-keep save" disabled style="justify-content:center;margin-top:auto">Save answer</button>
+</div>`}
+const anyHTML=(p,b)=>p.pair?pairHTML(p,b):(p.ask&&!p.answer)?askHTML(p,b):cardHTML(p,b);
+function labels(){const l=L(people[i]);const dot=v=>`<b style="background:${v}"></b>`;
+ $('hl').innerHTML=`${dot('var(--cut)')}<i>←</i><span>${esc(l.cut)}</span>`;
+ $('hr').innerHTML=`<span>${esc(l.keep)}</span><i>→</i>${dot('var(--keep)')}`;
+ $('hu').innerHTML=`${dot('var(--merge)')}<i>↑</i><span>${esc(l.merge)}</span>`;
+ $('hd').innerHTML=`${dot('var(--look)')}<i>↓</i><span class="t"><span>${esc(l.look)} ${EXT}</span><small>${esc(l.lookSub)}</small></span>`;
+ $('bcut').textContent='← '+l.cut;$('bkeep').textContent=l.keep+' →';$('bmerge').textContent='↑ '+l.merge;
+ $('blook').innerHTML='↓ '+esc(l.look)+' '+EXT;
+}
+function render(){
+ const P=people[i];
+ $('batch').textContent=paused||!P?'':P.again?'Back from earlier':(P.pair||P.slot===undefined)?'Possible duplicates':`Batch ${Math.floor(P.slot/5)+1} · card ${P.slot%5+1} of 5`;
+ if(paused){deck.innerHTML=`<div class="card done" style="justify-content:center;align-items:center;cursor:default;gap:12px"><div class="nm">On a break</div><p class="hd">Your decisions and queue are saved.</p><button class="b-keep" id="resume">Resume</button></div>`;$('resume').onclick=()=>{paused=false;render()};renderQ();labels();return}
+ if(i>=people.length){deck.innerHTML=`<div class="card done" style="justify-content:center;align-items:center;cursor:default"><div class="nm">All caught up</div><p class="hd">${q.length} decisions waiting in the queue.</p></div>`}
+ else deck.innerHTML=(people[i+1]?anyHTML(people[i+1],true):'')+anyHTML(people[i],false);
+ const c={cut:0,keep:0,pair:0,merge:0,look:0,verify:0};q.forEach(d=>{if(!/^Answered/.test(d.t))c[d.k]++;(d.tasks||[]).forEach(t=>{if(/^Verify/.test(t.label))c.verify++})});
+ const names={cut:"Cut",keep:"Keep",pair:"Pairs",merge:"Later",look:"Checked",verify:"Verify"};
+ cnt.innerHTML=Object.keys(c).map(k=>`<div><strong style="color:${col[k]}">${c[k]}</strong>${names[k]}</div>`).join('');
+ renderQ();
+ labels();bind();
+}
+const allT=()=>q.flatMap(d=>d.tasks||[]);
+const ICON={pending:'<span class="ring"></span>',running:'<span class="spin"></span>',done:'<span class="ok">✓</span>',waiting:'<span class="wait">◷</span>',skipped:'<span class="skip">–</span>',opened:'<span class="wait">↗</span>'};
+const SUB={running:'Working…',done:'Done',waiting:'Waiting for next sync',skipped:'Skipped',opened:'Opened. Tap Done when you have finished there.'};
+function renderQ(){
+ const cur=processing?allT().find(t=>t.mode==='user'&&(t.state==='pending'||t.state==='opened')):null;
+ ql.innerHTML=q.length?q.map(d=>{const ts=d.tasks||[];
+  return `<li class="${ts.includes(cur)?'cur':''}"><div class="qh"><span>${esc(d.n)}</span><span style="color:${col[d.k]}">${esc(d.t)}</span></div>${ts.map(t=>{const id=allT().indexOf(t);
+   const userBtns=t.mode==='user'&&(t.state==='pending'||t.state==='opened')?`<div class="ub"><button class="b-look" data-open="${id}">Open ${esc(t.dest)} ${EXT}</button><button class="b-keep" data-done="${id}">Done</button><button class="b-ghost" data-skip="${id}">Skip</button></div>`:'';
+   const sub=SUB[t.state]||(t.mode==='user'?(processing&&t!==cur?'Up next':''):'');
+   return `<div class="tk"><span class="st">${ICON[t.state]}</span><span>${esc(t.label)}</span>${sub?`<small>${esc(sub)}</small>`:''}${userBtns}</div>`}).join('')}</li>`}).join(''):'<li class="empty">No decisions yet.</li>';
+ const pend=allT().filter(t=>t.state==='pending'||t.state==='opened').length;
+ const pb=$('proc');pb.textContent=pend?`Process queue (${pend} step${pend>1?'s':''})`:'Nothing to process';pb.disabled=!pend;
+ if(cur){const el=ql.querySelector('li.cur');if(el)el.scrollIntoView({block:'nearest'})}else if(!processing)ql.scrollTop=ql.scrollHeight;
+}
+function settle(){if(processing&&!allT().some(t=>t.mode==='user'&&(t.state==='pending'||t.state==='opened')))processing=false;renderQ()}
+$('proc').addEventListener('click',()=>{processing=true;
+ allT().filter(t=>t.mode==='bg'&&t.state==='pending').forEach(t=>{t.state='running';setTimeout(()=>{t.state=/next sync/.test(t.label)?'waiting':'done';settle()},700+Math.random()*1800)});
+ settle()});
+ql.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const T=allT();
+ if(b.dataset.open){T[+b.dataset.open].state='opened'}
+ if(b.dataset.done){T[+b.dataset.done].state='done'}
+ if(b.dataset.skip){T[+b.dataset.skip].state='skipped'}
+ settle()});
+function modal(html,bind,anim='shake'){const m=$('modal'),b=$('mbox');b.innerHTML=html;m.hidden=false;b.classList.remove('shake','pulse');void b.offsetWidth;if(anim!=='none')b.classList.add(anim);bind(b);const f=b.querySelector('[data-focus]')||b.querySelector('button');f&&f.focus()}
+function closeModal(){$('modal').hidden=true}
+function snapBack(){const c=deck.querySelector('.card:not(.back)');if(c){c.style.transform='';const st=c.querySelector('#stamp');if(st)st.style.opacity=0}}
+function checkFamiliar(p){
+ modal(`<svg width="40" height="40" viewBox="0 0 40 40" style="margin:0 auto"><circle cx="20" cy="20" r="18" fill="#ffc94d"/><rect x="18" y="9" width="4" height="15" rx="2" fill="#5a3b00"/><circle cx="20" cy="30" r="2.6" fill="#5a3b00"/></svg><h3>Cut ${esc(p.n)}?</h3><p>${esc(p.familiar)}. People you're in touch with usually stay.</p><div class="row"><button class="b-keep" data-x="err">My mistake, don't cut</button><button class="b-cut" data-x="ok">Yes, cut ${esc(p.n.split(' ')[0])}</button></div>`,
+  b=>{b.querySelector('[data-x=ok]').onclick=()=>{closeModal();decide('cut',0,0,true)};
+      b.querySelector('[data-x=err]').onclick=()=>{closeModal();snapBack();errors++;if(errors>=2)suggestBreak()}});
+}
+function checkBot(p){
+ modal(`<svg width="40" height="40" viewBox="0 0 40 40" style="margin:0 auto"><circle cx="20" cy="20" r="18" fill="#ff6f59"/><rect x="11" y="14" width="18" height="14" rx="4" fill="#fff"/><circle cx="16" cy="21" r="2" fill="#ff6f59"/><circle cx="24" cy="21" r="2" fill="#ff6f59"/><rect x="19" y="8" width="2" height="6" fill="#fff"/></svg><h3>Keep ${esc(p.n)}?</h3><p>${esc(p.flag.m)}</p><p>Keeping it leaves a likely fake account connected to you.</p><div class="row"><button class="b-cut" data-x="err">My mistake, don't keep</button><button class="b-keep" data-x="ok">Yes, keep it</button></div>`,
+  b=>{b.querySelector('[data-x=ok]').onclick=()=>{closeModal();decide('keep',0,0,true)};
+      b.querySelector('[data-x=err]').onclick=()=>{closeModal();snapBack();errors++;if(errors>=2)suggestBreak('bot')}},'pulse');
+}
+const crossAcct=p=>p.pair.every(x=>x.acct)&&new Set(p.pair.map(x=>x.acct)).size>1;
+const NUM=['zero','one','two','three','four','five'];
+function acctSheet(p){const R=p.pair,first=R[0].n.split(' ')[0],n=R.length;
+ modal(`<h3 tabindex="-1" data-focus style="outline:none">${esc(first)} is in ${NUM[n]||n} of your accounts</h3><p>${R.map(x=>esc(x.acct)).join(' · ')}</p>
+  <div class="choices">
+   <button class="choice" data-x="both"><span class="ci">⟷</span><b>Keep ${n>2?'all':'both'} copies</b><span>Each account keeps its own ${esc(first)}, unchanged. Only Social-Scissors treats them as one person; nothing changes in your accounts.</span><small>Good when they matter in each place.</small></button>
+   <button class="choice" data-x="comb"><span class="ci">◉</span><b>Combine${n>2?' some or all':' into one'}</b><span>${n>2?'Choose which copies become one, and which account keeps them. Combined copies are deleted from their other accounts.':'Pick one account to keep them. The other copy is deleted from that account.'}</span><small>Good when ${n>2?'some copies are':'the duplicate is'} just clutter.</small></button>
+  </div>
+  <button class="b-ghost cancel" data-x="cancel">Cancel</button>`,
+ b=>{b.querySelector('[data-x=cancel]').onclick=()=>{closeModal();snapBack()};
+     b.querySelector('[data-x=both]').onclick=()=>{closeModal();decide('keep',0,0,{mode:'both',keep:null,del:[],linked:R})};
+     b.querySelector('[data-x=comb]').onclick=()=>n>2?acctSelect(p,new Set()):acctPick(p,R)},'none');
+}
+function acctRows(list,type,sel){return list.map((x,k)=>`<button class="acct" data-k="${k}" aria-pressed="${sel&&sel.has(k)?'true':'false'}"><span class="${type}"></span><span class="at"><b>${esc(x.acct)}</b><span>${esc(x.holds)}</span><small>${esc(x.acctNote)}</small></span></button>`).join('')}
+function acctSelect(p,sel){const R=p.pair,first=R[0].n.split(' ')[0];
+ modal(`<h3 tabindex="-1" data-focus style="outline:none">Which copies of ${esc(first)} should become one?</h3><p>Pick at least two. Copies you leave out stay untouched in their accounts. Only Social-Scissors notes that they're the same person.</p>
+  <div class="accts">${acctRows(R,'box',sel)}</div>
+  <button class="b-next go" ${sel.size<2?'disabled':''}>${sel.size<2?'Pick at least two':'Next: choose where they live'}</button>
+  <button class="b-ghost cancel" data-x="back">Back</button>`,
+ b=>{const go=b.querySelector('.go');
+  b.querySelectorAll('.acct').forEach(el=>el.onclick=()=>{const k=+el.dataset.k;sel.has(k)?sel.delete(k):sel.add(k);el.setAttribute('aria-pressed',String(sel.has(k)));go.disabled=sel.size<2;go.textContent=sel.size<2?'Pick at least two':'Next: choose where they live'});
+  go.onclick=()=>acctPick(p,[...sel].sort().map(k=>R[k]),sel);
+  b.querySelector('[data-x=back]').onclick=()=>acctSheet(p)},'none');
+}
+function acctPick(p,chosen,sel){const R=p.pair,first=R[0].n.split(' ')[0];let pick=null;
+ const left=R.filter(x=>!chosen.includes(x));
+ modal(`<h3 tabindex="-1" data-focus style="outline:none">Keep ${esc(first)} in which account?</h3>${left.length?`<p>${left.map(x=>esc(x.acct)).join(', ')} keeps its own copy, untouched. Only Social-Scissors notes the link.</p>`:''}
+  <div class="accts">${acctRows(chosen,'rad')}</div>
+  <button class="b-cut go" disabled>Choose an account</button>
+  <button class="b-ghost cancel" data-x="back">Back</button>`,
+ b=>{const go=b.querySelector('.go');
+  b.querySelectorAll('.acct').forEach(el=>el.onclick=()=>{b.querySelectorAll('.acct').forEach(o=>o.setAttribute('aria-pressed','false'));el.setAttribute('aria-pressed','true');pick=+el.dataset.k;const d=chosen.length-1;go.disabled=false;go.textContent=`Combine into ${chosen[pick].acct} and delete ${d} cop${d>1?'ies':'y'}`});
+  go.onclick=()=>{closeModal();decide('keep',0,0,{mode:'comb',keep:chosen[pick],del:chosen.filter((x,k)=>k!==pick),linked:left})};
+  b.querySelector('[data-x=back]').onclick=()=>R.length>2?acctSelect(p,sel||new Set()):acctSheet(p)},'none');
+}
+function suggestBreak(kind){
+ const txt=kind==='bot'
+  ?`<h3>Your thumb is on autopilot</h3><p>A bot nearly got waved through just now, and that's the second near-miss. Swiping this fast, even the fake accounts start looking friendly.</p><p>Shake it out and come back sharp; your progress is saved.</p>`
+  :`<h3>Time for a short break?</h3><p>That's the second time a swipe almost cut someone you're in touch with. Pruning goes better with fresh eyes, and your progress is saved.</p>`;
+ modal(`<svg width="44" height="40" viewBox="0 0 44 40" style="margin:0 auto"><path d="M8 14h22v12a9 9 0 0 1-9 9h-4a9 9 0 0 1-9-9z" fill="#7cc4ff"/><path d="M30 17h3a5 5 0 0 1 0 10h-3" stroke="#7cc4ff" stroke-width="3" fill="none"/><path d="M14 4c-2 3 2 4 0 7M20 4c-2 3 2 4 0 7M26 4c-2 3 2 4 0 7" stroke="#9fb3ac" stroke-width="2" fill="none" stroke-linecap="round"/></svg>${txt}<div class="row"><button class="b-keep" data-x="brk">Take a break</button><button class="b-ghost" data-x="go">Keep going</button></div>`,
+  b=>{b.querySelector('[data-x=go]').onclick=()=>{closeModal();errors=0};
+      b.querySelector('[data-x=brk]').onclick=()=>{closeModal();errors=0;paused=true;render()}});
+}
+function decide(a,dx=0,dy=0,confirmed=false){
+ if(paused||i>=people.length||!$('modal').hidden)return;
+ if(people[i].ask&&!people[i].answer&&a!=='merge'){const b=deck.querySelector('.card.ask:not(.back)');if(b){b.classList.remove('shake');void b.offsetWidth;b.classList.add('shake')}return}
+ if(a==='cut'&&people[i].familiar&&!confirmed){checkFamiliar(people[i]);return}
+ if(a==='keep'&&people[i].flag&&people[i].flag.t==='bot'&&!confirmed){checkBot(people[i]);return}
+ if(a==='keep'&&people[i].pair&&!confirmed&&crossAcct(people[i])){acctSheet(people[i]);return}hist.push({i,people:people.slice(),q:q.slice()});
+ const card=deck.querySelector('.card:not(.back)');
+ const v={cut:[-1,0],keep:[1,0],merge:[0,-1],look:[0,1]}[a];
+ card.style.transform=`translate(${v[0]*600+dx}px,${v[1]*600+dy}px) rotate(${v[0]*18}deg)`;card.style.opacity=0;
+ const p=people[i];const l=L(p);i++;
+ if(a==='merge'){people.push(Object.assign({},p,{again:true}));q.push({n:p.n,k:'merge',t:'Later · back in deck',tasks:[]})}
+ else if(a==='look'){people.push(Object.assign({},p,{checked:true,again:true}));q.push({n:p.n,k:'look',t:(p.pair?'Compared':'Opened '+p.dest)+' ↗ · resolve later',tasks:[]})}
+ else if(p.pair&&a==='keep'&&confirmed&&confirmed.mode){const R=p.pair,A=R[0];const both=confirmed.mode==='both';const c=confirmed;
+  const note=both?`Linked only inside Social-Scissors across ${R.length} accounts (${R.map(x=>x.acct).join(' · ')}). Every copy stays as it is in its account.`:`Combined into ${c.keep.acct}. The copy in ${c.del.map(x=>x.acct).join(' and ')} will be deleted (backed up first).${c.linked.length?` ${c.linked.map(x=>x.acct).join(', ')} keeps its own copy, untouched (linked only inside Social-Scissors).`:''}`;
+  const mg={face:A.face,n:A.n,h:both?`Contacts · ${R.length} accounts, linked`:'Contacts · '+c.keep.acct+(c.linked.length?` + ${c.linked.length} linked`:''),dest:'Contacts',nets:['Phone contact'],last:A.last,mut:R.map(x=>x.mut).join('; '),how:A.how,flag:{t:'dup',m:note}};
+  people.splice(i,0,mg);
+  const T=(l)=>({mode:'bg',label:l,state:'pending'});
+  const tasks=both?[T('Link all records in Social-Scissors')]:[T(`Back up ${c.del.length+1} originals`),T('Combine fields into '+c.keep.acct),...c.del.map(x=>T('Delete copy from '+x.acct)),...(c.linked.length?[T('Link '+c.linked.map(x=>x.acct).join(', ')+' copy in Social-Scissors')]:[])];
+  q.push({n:p.n,k:'pair',t:both?'Linked · kept all':'Combined into '+c.keep.acct,tasks})}
+ else if(p.pair&&a==='keep'){const A=p.pair[0],B=p.pair[1];const mg={face:A.face,n:A.n,h:"Merged · "+A.nets.concat(B.nets).join(" · "),dest:A.dest,nets:A.nets.concat(B.nets),last:A.last,mut:A.mut+"; "+B.mut,how:A.how,flag:{t:"dup",m:`Merged from 2 records (${B.n}). Keep or cut now applies to both.`}};people.splice(i,0,mg);q.push({n:p.n,k:'pair',t:'Merged',tasks:tasksFor(p,'keep')})}
+ else if(p.pair&&a==='cut'){people.splice(i,0,...p.pair);q.push({n:p.n,k:'pair',t:'Different people',tasks:tasksFor(p,'cut')})}
+ else q.push({n:p.n,k:a,t:l[a]+(a==='cut'&&p.doneThere?' · already done on '+p.dest:''),tasks:tasksFor(p,a)});
+ setTimeout(render,220);
+}
+function bind(){
+ const card=deck.querySelector('.card:not(.back):not(.done)');if(!card)return;
+ if(card.classList.contains('ask')){const p=people[i];let f=null;const c=new Set();const sv=card.querySelector('.save');
+  card.querySelectorAll('[data-g=f] .opt').forEach(b=>b.onclick=()=>{card.querySelectorAll('[data-g=f] .opt').forEach(x=>x.setAttribute('aria-pressed','false'));b.setAttribute('aria-pressed','true');f=b.dataset.v;sv.disabled=false});
+  card.querySelectorAll('[data-g=c] .opt').forEach(b=>b.onclick=()=>{const on=b.getAttribute('aria-pressed')!=='true';b.setAttribute('aria-pressed',String(on));on?c.add(b.dataset.v):c.delete(b.dataset.v)});
+  sv.onclick=()=>{hist.push({i,people:people.slice(),q:q.slice()});people[i]=Object.assign({},p,{answer:{f,c:[...c]},last:f==='Never'?'You said you never contact them':p.last});
+   if(f==='This week'||f==='This month')people[i].familiar=`You said you contact them ${f.toLowerCase()}`;
+   q.push({n:p.n,k:'keep',t:'Answered: '+f,tasks:[{mode:'bg',label:'Save how often you contact them',state:'pending'}]});render()};
+  return}
+ const st=card.querySelector('#stamp');let sx,sy,on=false;
+ const rb=card.querySelector('[data-res]');if(rb){rb.addEventListener('pointerdown',e=>e.stopPropagation());rb.addEventListener('click',()=>{people[i]=Object.assign({},people[i],{doneThere:!people[i].doneThere});render()})}
+ card.addEventListener('pointerdown',e=>{on=true;sx=e.clientX;sy=e.clientY;card.classList.add('drag');card.setPointerCapture(e.pointerId)});
+ card.addEventListener('pointermove',e=>{if(!on)return;const dx=e.clientX-sx,dy=e.clientY-sy;card.style.transform=`translate(${dx}px,${dy}px) rotate(${dx/18}deg)`;
+  const a=dir(dx,dy,40);st.style.opacity=a?Math.min(1,Math.max(Math.abs(dx),Math.abs(dy))/120):0;if(a){const l=L(people[i]);st.textContent=a==='look'?l.look+' ↗':l[a];st.style.color=st.style.borderColor=stampCol[a]}});
+ card.addEventListener('pointerup',e=>{if(!on)return;on=false;card.classList.remove('drag');const dx=e.clientX-sx,dy=e.clientY-sy,a=dir(dx,dy,110);if(a)decide(a,dx,dy);else{card.style.transform='';st.style.opacity=0}});
+}
+function dir(dx,dy,t){if(Math.max(Math.abs(dx),Math.abs(dy))<t)return null;return Math.abs(dx)>=Math.abs(dy)?(dx>0?'keep':'cut'):(dy<0?'merge':'look')}
+document.querySelectorAll('[data-a]').forEach(b=>b.addEventListener('click',()=>decide(b.dataset.a)));
+$('undo').addEventListener('click',()=>{if(!$('modal').hidden)return;const h=hist.pop();if(!h)return;i=h.i;people.length=0;people.push(...h.people);q.length=0;q.push(...h.q);render()});
+document.addEventListener('keydown',e=>{const a={ArrowLeft:'cut',ArrowRight:'keep',ArrowUp:'merge',ArrowDown:'look'}[e.key];if(a){e.preventDefault();decide(a)}});
+render();
+}
+</script>
+</body></html>
