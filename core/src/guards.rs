@@ -28,7 +28,7 @@ pub struct GuardCopy {
     pub mistake: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GuardSession {
     mistakes: u8,
 }

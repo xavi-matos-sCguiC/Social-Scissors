@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use serde::{Deserialize, Serialize};
 
 use crate::config::FREQUENCY_REASK_DAYS;
 use crate::decisions::{
@@ -77,15 +78,21 @@ pub enum InvalidDecision {
 
 /// What a decision's graph effect replaced: the previous value of every node
 /// and record it touched (`None` when it did not exist before).
-#[derive(Debug, Clone, Default)]
-struct GraphUndo {
+///
+/// Public only so it can sit in a [`SessionSnapshot`](crate::persist::SessionSnapshot);
+/// its contents are opaque outside the core.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GraphUndo {
     nodes: Vec<(NodeId, Option<Node>)>,
     records: Vec<(RecordId, Option<Record>)>,
 }
 
 /// How to reverse a decision's graph effect.
-#[derive(Debug, Clone)]
-enum UndoInfo {
+///
+/// Public only so it can sit in a [`SessionSnapshot`](crate::persist::SessionSnapshot);
+/// apps store the snapshot as bytes and never build one of these.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum UndoInfo {
     /// An answer only touches one field: put the previous value back, on
     /// whichever node now holds the person, leaving the rest of the graph alone.
     Answer {
@@ -99,25 +106,28 @@ enum UndoInfo {
     Structural { snap: GraphUndo, generation: u64 },
 }
 
+// Fields are `pub(crate)` so `persist` can snapshot and rebuild a session.
 pub struct Session<S: LogStore> {
-    graph: Graph,
-    log: DecisionLog<S>,
-    device: DeviceId,
+    pub(crate) graph: Graph,
+    pub(crate) log: DecisionLog<S>,
+    pub(crate) device: DeviceId,
     /// Batch composition only.
-    rng: ChaCha8Rng,
+    pub(crate) rng: ChaCha8Rng,
+    /// The seed `rng` was first drawn from; a restore re-seeds from it.
+    pub(crate) batch_seed: u64,
     /// Decision ids only; the app passes OS entropy so ids never repeat across launches.
-    ids: Box<dyn RngCore + Send>,
-    default_country: String,
-    queue: Queue,
-    guards: GuardSession,
-    history: CalibrationHistory,
+    pub(crate) ids: Box<dyn RngCore + Send>,
+    pub(crate) default_country: String,
+    pub(crate) queue: Queue,
+    pub(crate) guards: GuardSession,
+    pub(crate) history: CalibrationHistory,
     /// Verification cards from reconciliation, kept until decided.
-    verifications: Vec<Card>,
-    undo: BTreeMap<DecisionId, UndoInfo>,
+    pub(crate) verifications: Vec<Card>,
+    pub(crate) undo: BTreeMap<DecisionId, UndoInfo>,
     /// Bumped by every source re-read that changes the graph (`absorb`).
     /// Decisions can't change the graph between a decision and its undo,
     /// because undo is last-in first-out.
-    generation: u64,
+    pub(crate) generation: u64,
 }
 
 /// Later and Check hand the card back; it returns marked "Back from earlier".
@@ -167,6 +177,7 @@ impl<S: LogStore> Session<S> {
             log,
             device,
             rng: ChaCha8Rng::seed_from_u64(seed),
+            batch_seed: seed,
             ids,
             default_country,
             queue: Queue::new(),
@@ -318,7 +329,7 @@ impl<S: LogStore> Session<S> {
             .is_some_and(|a| Timestamp::days_between(a.at, now) <= FREQUENCY_REASK_DAYS)
     }
 
-    fn snapshot(&self, nodes: &[NodeId], records: &[RecordId]) -> GraphUndo {
+    fn graph_undo(&self, nodes: &[NodeId], records: &[RecordId]) -> GraphUndo {
         GraphUndo {
             nodes: nodes
                 .iter()
@@ -331,7 +342,7 @@ impl<S: LogStore> Session<S> {
         }
     }
 
-    fn restore(&mut self, u: UndoInfo) {
+    fn apply_undo(&mut self, u: UndoInfo) {
         match u {
             UndoInfo::Structural { snap, .. } => self.restore_snapshot(snap),
             UndoInfo::Answer {
@@ -395,7 +406,7 @@ impl<S: LogStore> Session<S> {
                 if nodes.is_empty() {
                     return Ok(None);
                 }
-                let undo = self.snapshot(&nodes, &[]);
+                let undo = self.graph_undo(&nodes, &[]);
                 let target = self.graph.merge(&nodes)?;
                 let all: Vec<RecordId> = self
                     .graph
@@ -448,7 +459,7 @@ impl<S: LogStore> Session<S> {
                         nodes.push(n.id.clone());
                     }
                 }
-                let undo = self.snapshot(&nodes, records);
+                let undo = self.graph_undo(&nodes, records);
                 for r in records {
                     self.graph.remove_record(r);
                 }
@@ -631,7 +642,8 @@ impl<S: LogStore> Session<S> {
             .find(|d| d.undoes.is_none() && !undone.contains(&d.id))
             .map(|d| (*d).clone())
             .ok_or(SessionError::NothingToUndo)?;
-        // Snapshots live in memory: without one, the graph effect can't be reversed.
+        // Undo info is kept in the session snapshot; a decision without one
+        // (an older snapshot, or none) can't have its graph effect reversed.
         if has_graph_effect(&last.action) && !self.undo.contains_key(&last.id) {
             return Err(SessionError::CannotUndoAfterRestart);
         }
@@ -651,7 +663,7 @@ impl<S: LogStore> Session<S> {
         };
         self.log.append(u)?;
         if let Some(snap) = self.undo.remove(&last.id) {
-            self.restore(snap);
+            self.apply_undo(snap);
         }
         // Tasks still running are settled by the queue when they finish.
         self.queue.undo(&last.id, &self.graph);
