@@ -8,6 +8,7 @@ use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
 use crate::config::FREQUENCY_REASK_DAYS;
+use crate::decisions::log::LogEntry;
 use crate::decisions::{
     Action, Decision, DecisionId, DecisionLog, LogError, LogStore, MergeResolution,
 };
@@ -20,7 +21,8 @@ use crate::graph::{Graph, GraphError};
 use crate::guards::{guard_for, BreakKind, Guard, GuardSession};
 use crate::integrity::Reconciliation;
 use crate::model::{Answer, DeviceId, Node, NodeId, Record, RecordId, Source};
-use crate::signals::duplicates::find_merge_suggestions_excluding;
+use crate::persist::ReplayReport;
+use crate::signals::duplicates::{find_merge_suggestions_excluding, MergeSuggestion};
 use crate::tasks::queue::Queue;
 use crate::tasks::{tasks_for, LinkOutAction, TaskKind};
 use crate::time::Timestamp;
@@ -607,7 +609,21 @@ impl<S: LogStore> Session<S> {
         };
         self.log.append(d.clone())?;
 
-        // 4. Graph effects, remembered for Undo.
+        // 4 and 5. Everything after the log write; replay reuses it.
+        let n = self.apply_logged(c, &d, now)?;
+        Ok(DecideOutcome::Recorded { tasks: n })
+    }
+
+    /// Applies a decision already in the log: its graph effect (remembered
+    /// for Undo) and its tasks. Returns how many tasks were queued. No
+    /// validation or guard runs here: the decision was accepted when logged.
+    pub(crate) fn apply_logged(
+        &mut self,
+        c: &Card,
+        d: &Decision,
+        now: Timestamp,
+    ) -> Result<usize, SessionError> {
+        // Graph effects, remembered for Undo.
         // `validate` ran first, so a graph error here means a bug; surface it
         // rather than panic across the FFI boundary.
         let effect = self.apply_graph_effect(c, &d.action, now);
@@ -616,11 +632,88 @@ impl<S: LogStore> Session<S> {
             self.undo.insert(d.id.clone(), u);
         }
 
-        // 5. Tasks.
-        let tasks = tasks_for(&d, c, &self.graph, now);
+        // Tasks.
+        let tasks = tasks_for(d, c, &self.graph, now);
         let n = tasks.len();
         self.queue.enqueue(tasks);
-        Ok(DecideOutcome::Recorded { tasks: n })
+        Ok(n)
+    }
+
+    /// Applies a logged undo of `target`: restores the graph and unwinds its
+    /// tasks.
+    fn apply_logged_undo(&mut self, target: &DecisionId) {
+        if let Some(snap) = self.undo.remove(target) {
+            self.apply_undo(snap);
+        }
+        // Tasks still running are settled by the queue when they finish.
+        self.queue.undo(target, &self.graph);
+    }
+
+    /// The card a logged decision was made on, rebuilt from the current
+    /// graph and stored verification cards. `None` when its people or its
+    /// verification card are gone.
+    fn resolve_card(&self, r: &CardRef, at: Timestamp) -> Option<Card> {
+        match r {
+            CardRef::Node(node) => self.graph.node(node).map(|_| Card::Node {
+                node: node.clone(),
+                kind: classify_node(&self.graph, node, at),
+            }),
+            CardRef::Merge(nodes) => {
+                if nodes.is_empty() || nodes.iter().any(|n| self.graph.node(n).is_none()) {
+                    return None;
+                }
+                let found = find_merge_suggestions_excluding(
+                    &self.graph,
+                    &self.default_country,
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                )
+                .into_iter()
+                .find(|m| card_ref(&Card::Merge(m.clone())) == *r);
+                // The people are all still here even if the evidence that
+                // suggested the merge is not; only the nodes matter to apply it.
+                Some(Card::Merge(found.unwrap_or_else(|| MergeSuggestion {
+                    nodes: nodes.clone(),
+                    evidence: vec![],
+                    phone_nodes: 0,
+                    email_nodes: 0,
+                    photo_nodes: 0,
+                })))
+            }
+            CardRef::Verification(_) => self
+                .verifications
+                .iter()
+                .find(|v| card_ref(v) == *r)
+                .cloned(),
+        }
+    }
+
+    /// Applies the log entries from `from` on, each exactly once, as they
+    /// were applied when first logged: a decision at its own time, an undo by
+    /// reversing its target. Unknown entries, and decisions whose card no
+    /// longer resolves, are skipped; either way the entry counts as applied
+    /// to this session's state.
+    pub(crate) fn replay_from(&mut self, from: usize) -> ReplayReport {
+        let entries: Vec<LogEntry> = self.log.entries().get(from..).unwrap_or(&[]).to_vec();
+        let mut report = ReplayReport::default();
+        for e in entries {
+            let LogEntry::Known(d) = e else {
+                report.skipped += 1;
+                continue;
+            };
+            if let Some(target) = &d.undoes {
+                self.apply_logged_undo(target);
+                report.applied += 1;
+                continue;
+            }
+            match self.resolve_card(&d.card, d.at) {
+                // A graph error is a bug (see `apply_logged`); the entry is
+                // counted as skipped rather than refusing the launch.
+                Some(c) if self.apply_logged(&c, &d, d.at).is_ok() => report.applied += 1,
+                _ => report.skipped += 1,
+            }
+        }
+        report
     }
 
     pub fn mistake(&mut self, g: &Guard) -> Option<BreakKind> {
@@ -662,11 +755,7 @@ impl<S: LogStore> Session<S> {
             undoes: Some(last.id.clone()),
         };
         self.log.append(u)?;
-        if let Some(snap) = self.undo.remove(&last.id) {
-            self.apply_undo(snap);
-        }
-        // Tasks still running are settled by the queue when they finish.
-        self.queue.undo(&last.id, &self.graph);
+        self.apply_logged_undo(&last.id);
         Ok(())
     }
 

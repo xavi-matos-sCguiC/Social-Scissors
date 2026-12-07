@@ -14,5 +14,5 @@ pub mod signals;
 pub mod tasks;
 pub mod time;
 
-pub use persist::{RestoreError, SessionSnapshot, SNAPSHOT_VERSION};
+pub use persist::{ReplayReport, RestoreError, SessionSnapshot, SNAPSHOT_VERSION};
 pub use session::{DecideOutcome, InvalidDecision, Session, SessionError};

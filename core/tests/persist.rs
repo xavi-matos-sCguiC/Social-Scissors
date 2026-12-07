@@ -7,14 +7,17 @@ use common::*;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use scissors_core::decisions::log::LogEntry;
-use scissors_core::decisions::{DecisionLog, MemoryLogStore, MergeResolution};
-use scissors_core::deck::cards::card_ref;
+use scissors_core::decisions::{
+    Decision, DecisionId, DecisionLog, MemoryLogStore, MergeResolution,
+};
+use scissors_core::deck::cards::{card_ref, Card, CardRef};
 use scissors_core::graph::Graph;
 use scissors_core::model::DeviceId;
-use scissors_core::persist::{RestoreError, SNAPSHOT_VERSION};
+use scissors_core::model::NodeId;
+use scissors_core::persist::{ReplayReport, RestoreError, SNAPSHOT_VERSION};
 use scissors_core::tasks::queue::{ClaimOutcome, Precondition, PreconditionCheck};
 use scissors_core::tasks::{Task, TaskId, TaskKind, TaskState};
-use scissors_core::Session;
+use scissors_core::{DecideOutcome, Session};
 
 /// The store as it would be on disk after these decisions.
 fn store_of(s: &Session<MemoryLogStore>) -> MemoryLogStore {
@@ -37,6 +40,13 @@ fn restore_from(
     bytes: Option<&[u8]>,
     store: MemoryLogStore,
 ) -> Result<Session<MemoryLogStore>, RestoreError> {
+    restore_reporting(bytes, store).map(|(s, _)| s)
+}
+
+fn restore_reporting(
+    bytes: Option<&[u8]>,
+    store: MemoryLogStore,
+) -> Result<(Session<MemoryLogStore>, ReplayReport), RestoreError> {
     Session::restore(
         bytes,
         DecisionLog::open(store).unwrap(),
@@ -221,4 +231,201 @@ fn snapshot_survives_a_relaunch_unchanged() {
     assert_eq!(before.undo.len(), 1);
     assert!(!before.history.last_used.is_empty());
     assert_eq!(relaunch(&s).snapshot(), before);
+}
+
+// --- Crash between the log write and the snapshot (§11.1, §11.4) ---
+
+fn delete_tasks_for(s: &mut Session<MemoryLogStore>, record: &str) -> usize {
+    s.queue()
+        .tasks()
+        .iter()
+        .filter(|t| matches!(&t.kind, TaskKind::DeleteContact { record: r, .. } if r.0 == record))
+        .count()
+}
+
+/// One decision logged and snapshotted, so the snapshot sits at log length 1.
+fn session_with_one_snapshotted_decision() -> (Session<MemoryLogStore>, Vec<u8>) {
+    let mut s = demo_session();
+    let maya = card_named(&s, "Maya Chen");
+    assert_eq!(
+        s.decide(&maya, keep(), now()).unwrap(),
+        DecideOutcome::Recorded { tasks: 1 }
+    );
+    let bytes = s.to_snapshot_bytes();
+    assert_eq!(s.snapshot().applied_log_entries, 1);
+    (s, bytes)
+}
+
+#[test]
+fn decision_logged_but_not_snapshotted_is_applied_once() {
+    let (mut s, old) = session_with_one_snapshotted_decision();
+    let greg = card_named(&s, "Greg Hollis");
+    s.decide(&greg, cut(), now()).unwrap();
+    assert_eq!(s.log().len(), 2);
+
+    // The app died before writing a new snapshot.
+    let (mut r, report) = restore_reporting(Some(&old), store_of(&s)).unwrap();
+    assert_eq!(
+        report,
+        ReplayReport {
+            applied: 1,
+            skipped: 0
+        }
+    );
+    assert_eq!(delete_tasks_for(&mut r, "contacts:greg"), 1);
+    assert!(!pool_refs(&r).contains(&card_ref(&greg)));
+    assert_eq!(r.applied_log_entries(), 2);
+    assert_eq!(r.snapshot(), s.snapshot());
+
+    // A second relaunch from the fresh snapshot replays nothing more.
+    let bytes = r.to_snapshot_bytes();
+    let (mut again, report) = restore_reporting(Some(&bytes), store_of(&r)).unwrap();
+    assert_eq!(
+        report,
+        ReplayReport {
+            applied: 0,
+            skipped: 0
+        }
+    );
+    assert_eq!(delete_tasks_for(&mut again, "contacts:greg"), 1);
+}
+
+#[test]
+fn merge_logged_but_not_snapshotted_is_applied_once() {
+    let (mut s, old) = session_with_one_snapshotted_decision();
+    let m = merge_card(&mut s);
+    s.decide(
+        &m,
+        scissors_core::decisions::Action::SamePerson(MergeResolution::SoftLink),
+        now(),
+    )
+    .unwrap();
+
+    let (mut r, report) = restore_reporting(Some(&old), store_of(&s)).unwrap();
+    assert_eq!(
+        report,
+        ReplayReport {
+            applied: 1,
+            skipped: 0
+        }
+    );
+    let Card::Merge(mc) = &m else { unreachable!() };
+    assert_eq!(
+        mc.nodes
+            .iter()
+            .filter(|n| r.graph().node(n).is_some())
+            .count(),
+        1
+    );
+    assert_eq!(soft_links_of(&r, &m), 1);
+    assert_eq!(r.graph(), s.graph());
+    assert_eq!(
+        r.queue()
+            .tasks()
+            .iter()
+            .filter(|t| matches!(t.kind, TaskKind::SoftLink { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(r.snapshot(), s.snapshot());
+    // The replay kept what Undo needs.
+    r.undo_last(now()).unwrap();
+    assert_eq!(r.graph(), &demo_graph());
+}
+
+#[test]
+fn undo_logged_but_not_snapshotted_is_replayed() {
+    let mut s = demo_session();
+    let greg = card_named(&s, "Greg Hollis");
+    s.decide(&greg, cut(), now()).unwrap();
+    // The removal ran before the undo, so the undo needs a restore.
+    let dev = DeviceId("iphone".into());
+    let plan = s.queue().start_processing(&dev);
+    let id = plan.background[0].clone();
+    assert_eq!(
+        s.queue()
+            .claim_and_check(&id, &dev, &Pc(Precondition::Ok))
+            .unwrap(),
+        ClaimOutcome::Run
+    );
+    s.queue().on_success(&id).unwrap();
+    let old = s.to_snapshot_bytes();
+
+    s.undo_last(now()).unwrap();
+    assert_eq!(s.log().len(), 2);
+
+    let (mut r, report) = restore_reporting(Some(&old), store_of(&s)).unwrap();
+    assert_eq!(
+        report,
+        ReplayReport {
+            applied: 1,
+            skipped: 0
+        }
+    );
+    // As if never decided ...
+    assert_eq!(r.graph(), &demo_graph());
+    assert!(pool_refs(&r).contains(&card_ref(&greg)));
+    // ... plus the restore that compensates the finished removal.
+    let restores: Vec<&Task> = r
+        .queue()
+        .tasks()
+        .iter()
+        .filter(|t| matches!(&t.kind, TaskKind::RestoreContact { record } if record.0 == "contacts:greg"))
+        .collect();
+    assert_eq!(restores.len(), 1);
+    assert_eq!(restores[0].state, TaskState::Pending);
+    assert_eq!(r.snapshot(), s.snapshot());
+    assert!(matches!(
+        r.undo_last(now()),
+        Err(scissors_core::SessionError::NothingToUndo)
+    ));
+}
+
+#[test]
+fn replaying_a_decision_for_a_card_that_no_longer_resolves_is_skipped() {
+    let (mut s, old) = session_with_one_snapshotted_decision();
+    let greg = card_named(&s, "Greg Hollis");
+    s.decide(&greg, cut(), now()).unwrap();
+    let mut store = store_of(&s);
+    // A decision whose person is not in the graph, then one this build can't read.
+    let ghost = Decision {
+        id: DecisionId("ghost".into()),
+        card: CardRef::Node(NodeId("node:gone".into())),
+        action: cut(),
+        at: now(),
+        device: DeviceId("ipad".into()),
+        undoes: None,
+    };
+    store
+        .entries
+        .push(serde_json::to_vec(&serde_json::json!({"v": 1, "d": ghost})).unwrap());
+    store
+        .entries
+        .push(br#"{"v": 99, "d": {"from": "the future"}}"#.to_vec());
+
+    let (mut r, report) = restore_reporting(Some(&old), store).unwrap();
+    assert_eq!(
+        report,
+        ReplayReport {
+            applied: 1,
+            skipped: 2
+        }
+    );
+    assert_eq!(r.applied_log_entries(), 4);
+    assert_eq!(r.snapshot().applied_log_entries, 4);
+    assert_eq!(delete_tasks_for(&mut r, "contacts:greg"), 1);
+    assert_eq!(r.graph(), s.graph());
+}
+
+#[test]
+fn log_behind_snapshot_is_refused() {
+    let (s, _) = session_with_one_snapshotted_decision();
+    let bytes = s.to_snapshot_bytes();
+    assert!(matches!(
+        restore_from(Some(&bytes), MemoryLogStore::default()),
+        Err(RestoreError::LogBehindSnapshot {
+            applied: 1,
+            found: 0
+        })
+    ));
 }
