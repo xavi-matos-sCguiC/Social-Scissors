@@ -247,7 +247,8 @@ fn absorb_marks_verified_cuts_done_and_removes_them() {
         verified_cuts: vec![gid.clone()],
         cards: vec![],
         os_joined: vec![],
-    });
+    })
+    .unwrap();
     assert!(s.graph().record(&gid).is_none());
     assert_eq!(s.queue().pending_count(), 0);
     assert!(s.queue().tasks().iter().all(|t| t.state == TaskState::Done));
@@ -283,7 +284,8 @@ fn absorb_adds_updates_and_stores_verification_cards() {
         verified_cuts: vec![],
         cards: vec![v.clone()],
         os_joined: vec![],
-    });
+    })
+    .unwrap();
     assert_eq!(s.graph().record(&new.id), Some(&new));
     assert_eq!(s.graph().record(&upd.id), Some(&upd));
     assert!(s.pool(now()).cards.contains(&v));
@@ -306,7 +308,8 @@ fn let_go_removes_records_and_undo_brings_them_back() {
         verified_cuts: vec![],
         cards: vec![v.clone()],
         os_joined: vec![],
-    });
+    })
+    .unwrap();
     let before = s.graph().clone();
     s.decide(&v, Action::LetGo, now()).unwrap();
     assert!(s.graph().record(&maya).is_none());
@@ -552,7 +555,7 @@ fn second_disappearance_after_restore_is_a_new_card() {
     use scissors_core::tasks::queue::Precondition;
     let mut s = demo_session();
     let first = disappeared("contacts:maya", now());
-    s.absorb(cards_only(vec![first.clone()]));
+    s.absorb(cards_only(vec![first.clone()])).unwrap();
     s.decide(&first, Action::Restore, now()).unwrap();
     let dev = DeviceId("iphone".into());
     for id in s.queue().start_processing(&dev).background {
@@ -564,7 +567,7 @@ fn second_disappearance_after_restore_is_a_new_card() {
     assert!(verification_cards(&s).is_empty());
     // Maya disappears again a week later: that is a new occurrence (§6.7).
     let second = disappeared("contacts:maya", now().plus_secs(7 * DAY));
-    s.absorb(cards_only(vec![second.clone()]));
+    s.absorb(cards_only(vec![second.clone()])).unwrap();
     assert_eq!(verification_cards(&s), vec![second]);
 }
 
@@ -572,18 +575,20 @@ fn second_disappearance_after_restore_is_a_new_card() {
 fn a_repeated_report_of_an_open_disappearance_is_one_card() {
     let mut s = demo_session();
     let first = disappeared("contacts:maya", now());
-    s.absorb(cards_only(vec![first.clone()]));
+    s.absorb(cards_only(vec![first.clone()])).unwrap();
     s.absorb(cards_only(vec![disappeared(
         "contacts:maya",
         now().plus_secs(DAY),
-    )]));
+    )]))
+    .unwrap();
     assert_eq!(verification_cards(&s), vec![first.clone()]);
     // Still one card while its restore has not run yet.
     s.decide(&first, Action::Restore, now()).unwrap();
     s.absorb(cards_only(vec![disappeared(
         "contacts:maya",
         now().plus_secs(2 * DAY),
-    )]));
+    )]))
+    .unwrap();
     assert!(verification_cards(&s).is_empty());
 }
 
@@ -603,7 +608,8 @@ fn absorb_os_joined_merges_nodes() {
             nameless.clone(),
             RecordId("contacts:unknown".into()),
         ]],
-    });
+    })
+    .unwrap();
     let n = s.graph().node_of(&sam).unwrap().clone();
     assert_eq!(s.graph().node_of(&nameless), Some(&n));
     assert_eq!(s.graph().records_of(&n).len(), 2);
@@ -641,7 +647,8 @@ fn undo_answer_after_os_join_keeps_the_joined_record() {
     let u = unclear_card(&mut s);
     s.decide(&u, answer(FrequencyAnswer::Rarely), now())
         .unwrap();
-    s.absorb(os_join("contacts:sam", "contacts:nameless"));
+    s.absorb(os_join("contacts:sam", "contacts:nameless"))
+        .unwrap();
     s.undo_last(now()).unwrap();
     assert_graph_consistent(&s);
     let sam = s
@@ -660,7 +667,8 @@ fn undo_merge_after_graph_change_is_refused() {
     let m = merge_card(&mut s);
     s.decide(&m, Action::SamePerson(MergeResolution::SoftLink), now())
         .unwrap();
-    s.absorb(os_join("contacts:sam", "contacts:nameless"));
+    s.absorb(os_join("contacts:sam", "contacts:nameless"))
+        .unwrap();
     let before = s.graph().clone();
     assert!(matches!(
         s.undo_last(now()),
@@ -674,7 +682,7 @@ fn undo_merge_after_graph_change_is_refused() {
 fn undo_let_go_after_graph_change_is_refused() {
     let mut s = demo_session();
     let v = disappeared("contacts:maya", now());
-    s.absorb(cards_only(vec![v.clone()]));
+    s.absorb(cards_only(vec![v.clone()])).unwrap();
     s.decide(&v, Action::LetGo, now()).unwrap();
     // The record is re-read again before the undo.
     let maya = person(
@@ -688,7 +696,8 @@ fn undo_let_go_after_graph_change_is_refused() {
         verified_cuts: vec![],
         cards: vec![],
         os_joined: vec![],
-    });
+    })
+    .unwrap();
     let before = s.graph().clone();
     assert!(matches!(
         s.undo_last(now()),
@@ -705,7 +714,8 @@ fn undo_merge_still_works_when_only_cards_arrived() {
     let m = merge_card(&mut s);
     s.decide(&m, Action::SamePerson(MergeResolution::SoftLink), now())
         .unwrap();
-    s.absorb(cards_only(vec![disappeared("contacts:maya", now())]));
+    s.absorb(cards_only(vec![disappeared("contacts:maya", now())]))
+        .unwrap();
     s.undo_last(now()).unwrap();
     assert_eq!(s.graph(), &before);
 }
@@ -825,7 +835,8 @@ fn add_rosa_copy(
         verified_cuts: vec![],
         cards: vec![],
         os_joined: vec![],
-    });
+    })
+    .unwrap();
 }
 
 #[test]
@@ -876,7 +887,8 @@ fn combine_with_a_read_only_copy_is_rejected() {
         verified_cuts: vec![],
         cards: vec![],
         os_joined: vec![],
-    });
+    })
+    .unwrap();
     add_rosa_copy(&mut s, "contacts:rosa-google", google_account());
     let m = merge_card(&mut s);
     let Card::Merge(sug) = &m else { unreachable!() };
@@ -922,7 +934,8 @@ fn actions_must_fit_the_card_kind() {
         gone.clone(),
         back.clone(),
         conflict.clone(),
-    ]));
+    ]))
+    .unwrap();
     let bad: Vec<(&Card, Action)> = vec![
         (&m, cut_confirmed()),
         (&m, keep_confirmed()),
@@ -1014,7 +1027,7 @@ fn decided_people_are_not_suggested_for_a_merge() {
         unreachable!()
     };
     s.decide(&greg, cut(), now()).unwrap();
-    s.absorb(greg_on_instagram());
+    s.absorb(greg_on_instagram()).unwrap();
     assert_eq!(merges_with(&s, &gnode), 0);
     // The new account is its own card, not hidden behind Greg's cut.
     let ig = s
@@ -1038,10 +1051,10 @@ fn people_with_pending_cut_tasks_are_not_suggested_for_a_merge() {
         records: vec![RecordId("contacts:greg".into())],
         at: now(),
     };
-    s.absorb(cards_only(vec![back.clone()]));
+    s.absorb(cards_only(vec![back.clone()])).unwrap();
     s.decide(&back, cut_confirmed(), now()).unwrap();
     assert_eq!(s.queue().pending_count(), 1);
-    s.absorb(greg_on_instagram());
+    s.absorb(greg_on_instagram()).unwrap();
     assert_eq!(merges_with(&s, &gnode), 0);
 }
 
@@ -1053,7 +1066,7 @@ fn later_does_not_block_a_merge_suggestion() {
         unreachable!()
     };
     s.decide(&greg, Action::Later, now()).unwrap();
-    s.absorb(greg_on_instagram());
+    s.absorb(greg_on_instagram()).unwrap();
     assert_eq!(merges_with(&s, &gnode), 1);
 }
 
@@ -1163,7 +1176,8 @@ fn undone_delete_running_at_restart_then_verified_gone_is_restored() {
         verified_cuts: vec![gid.clone()],
         cards: vec![],
         os_joined: vec![],
-    });
+    })
+    .unwrap();
     assert!(s.queue().tasks().iter().any(|t| matches!(
         &t.kind,
         TaskKind::RestoreContact { record } if *record == gid
@@ -1184,12 +1198,13 @@ fn conflict_on(rec: &str, at: scissors_core::time::Timestamp) -> Card {
 fn a_decided_conflict_is_not_reraised_by_the_next_reread() {
     let mut s = demo_session();
     let c = conflict_on("contacts:sam", now());
-    s.absorb(cards_only(vec![c.clone()]));
+    s.absorb(cards_only(vec![c.clone()])).unwrap();
     s.decide(&c, Action::KeepBoth, now()).unwrap();
     s.absorb(cards_only(vec![conflict_on(
         "contacts:sam",
         now().plus_secs(3600),
-    )]));
+    )]))
+    .unwrap();
     assert!(verification_cards(&s).is_empty());
 }
 
@@ -1199,7 +1214,8 @@ fn a_card_reported_twice_in_one_reread_is_one_card() {
     s.absorb(cards_only(vec![
         conflict_on("contacts:sam", now()),
         conflict_on("contacts:sam", now().plus_secs(1)),
-    ]));
+    ]))
+    .unwrap();
     assert_eq!(verification_cards(&s).len(), 1);
 }
 
@@ -1212,7 +1228,7 @@ fn reappearing_again_after_a_second_cut_is_a_new_card() {
         at,
     };
     let first = back(now());
-    s.absorb(cards_only(vec![first.clone()]));
+    s.absorb(cards_only(vec![first.clone()])).unwrap();
     s.decide(&first, cut_confirmed(), now()).unwrap();
     s.absorb(Reconciliation {
         added: vec![],
@@ -1220,8 +1236,9 @@ fn reappearing_again_after_a_second_cut_is_a_new_card() {
         verified_cuts: vec![RecordId("contacts:greg".into())],
         cards: vec![],
         os_joined: vec![],
-    });
+    })
+    .unwrap();
     let second = back(now().plus_secs(30 * DAY));
-    s.absorb(cards_only(vec![second.clone()]));
+    s.absorb(cards_only(vec![second.clone()])).unwrap();
     assert_eq!(verification_cards(&s), vec![second]);
 }

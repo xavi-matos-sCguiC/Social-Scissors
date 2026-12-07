@@ -665,7 +665,7 @@ impl<S: LogStore> Session<S> {
     /// Takes in a source re-read: adds and updates go into the graph, new
     /// verification cards wait for the pool, OS-joined records merge into one
     /// node, and verified cuts are finished and removed. Disappeared-but-undecided records stay until Let go.
-    pub fn absorb(&mut self, r: Reconciliation) {
+    pub fn absorb(&mut self, r: Reconciliation) -> Result<(), SessionError> {
         if !(r.added.is_empty()
             && r.updated.is_empty()
             && r.os_joined.is_empty()
@@ -736,10 +736,8 @@ impl<S: LogStore> Session<S> {
                 }
             }
             if nodes.len() >= 2 {
-                // Every node was just looked up, so this cannot fail; if it
-                // ever does, skip the join rather than panic.
-                let merged = self.graph.merge(&nodes);
-                debug_assert!(merged.is_ok(), "os-joined nodes vanished: {merged:?}");
+                // Every node was just looked up, so this should not fail.
+                self.graph.merge(&nodes)?;
             }
         }
         for id in r.verified_cuts {
@@ -750,5 +748,19 @@ impl<S: LogStore> Session<S> {
                 self.graph.remove_record(&id);
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A graph error is unreachable through `decide`/`absorb` (they look nodes up
+    /// first), so the `?` mapping is checked through the conversion itself.
+    #[test]
+    fn graph_errors_convert_to_session_errors() {
+        let e: SessionError = GraphError::NothingToMerge.into();
+        assert!(matches!(e, SessionError::Graph(GraphError::NothingToMerge)));
     }
 }
