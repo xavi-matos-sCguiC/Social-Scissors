@@ -22,9 +22,12 @@ class MemoryLog(LogStoreCallback):
     def __init__(self, entries=None, fail_read=False):
         self.entries = list(entries or [])
         self.fail_read = fail_read
+        self.fail_append = False
         self.lock = threading.Lock()
 
     def append_durable(self, data):
+        if self.fail_append:
+            raise StoreFailure.Io(message="disk full")
         with self.lock:
             self.entries.append(bytes(data))
 

@@ -6,17 +6,23 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use scissors_core::decisions::DecisionLog;
+use scissors_core::guards::Guard;
 use scissors_core::model::DeviceId;
 use scissors_core::Session;
 
 mod contacts;
 mod errors;
 mod stores;
+mod views;
 
 pub use contacts::{AccountInput, ContactInput, ReadScopeView, SourceSummaryView};
 pub use errors::{FfiError, StoreFailure};
 use stores::CallbackLog;
 pub use stores::{LogStoreCallback, SnapshotStoreCallback};
+pub use views::{
+    ActionInput, BreakView, CardKindView, CardView, ChannelView, DecideResult, FrequencyView,
+    GuardAnimation, GuardView, LabelsView, PersonView,
+};
 
 uniffi::setup_scaffolding!();
 
@@ -41,6 +47,8 @@ pub struct ReplayReportView {
 struct State {
     session: Session<CallbackLog>,
     snapshots: Arc<dyn SnapshotStoreCallback>,
+    /// The guard the last `decide` returned, for `mistake`.
+    last_guard: Option<Guard>,
 }
 
 impl State {
@@ -104,7 +112,11 @@ impl ScissorsSession {
             config.default_country,
             config.batch_seed,
         )?;
-        let state = State { session, snapshots };
+        let state = State {
+            session,
+            snapshots,
+            last_guard: None,
+        };
         // Replay and restart recovery changed the state (ruling R12).
         state.persist()?;
         Ok(Arc::new(Self {
