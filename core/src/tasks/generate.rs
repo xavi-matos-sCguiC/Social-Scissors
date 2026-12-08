@@ -298,6 +298,7 @@ pub fn tasks_for(d: &Decision, card: &Card, g: &Graph, now: Timestamp) -> Vec<Ta
         Action::Later
         | Action::Check
         | Action::LetGo
+        | Action::ReviewIndividually
         | Action::KeepOneVersion(_)
         | Action::KeepBoth
         | Action::Separate => {}

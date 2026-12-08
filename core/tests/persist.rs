@@ -490,3 +490,84 @@ fn a_snapshot_without_removed_decisions_still_loads() {
     let r = restore_from(Some(&bytes), store_of(&s)).unwrap();
     assert_eq!(r.snapshot(), s.snapshot());
 }
+
+// ---- Task 6: review a mass disappearance one by one ----
+
+fn mass_session() -> (Session<MemoryLogStore>, Card) {
+    use scissors_core::deck::cards::VerificationKind;
+    use scissors_core::integrity::Reconciliation;
+    use scissors_core::model::{RecordId, Source};
+    let mut s = demo_session();
+    let mass = Card::Verification {
+        kind: VerificationKind::MassDisappearance {
+            source: Source::Contacts(phone_account()),
+            count: 25,
+        },
+        records: (0..25)
+            .map(|i| RecordId(format!("contacts:gone{i:02}")))
+            .collect(),
+        at: now(),
+    };
+    s.absorb(Reconciliation {
+        added: vec![],
+        updated: vec![],
+        verified_cuts: vec![],
+        cards: vec![mass.clone()],
+        os_joined: vec![],
+    })
+    .unwrap();
+    (s, mass)
+}
+
+fn open_verifications(s: &Session<MemoryLogStore>) -> Vec<Card> {
+    s.pool(now())
+        .cards
+        .into_iter()
+        .filter(|c| matches!(c, Card::Verification { .. }))
+        .collect()
+}
+
+#[test]
+fn review_one_by_one_survives_restore() {
+    use scissors_core::decisions::Action;
+    let (mut s, mass) = mass_session();
+    let snap = s.to_snapshot_bytes();
+    s.decide(&mass, Action::ReviewIndividually, now()).unwrap();
+    // Crash before the next snapshot: the decision is only in the log.
+    let mut r = restore_from(Some(&snap), store_of(&s)).unwrap();
+    assert_eq!(open_verifications(&r).len(), 25);
+    assert_eq!(open_verifications(&r), open_verifications(&s));
+    // The expansion's undo info was rebuilt by the replay.
+    r.undo_last(now()).unwrap();
+    assert_eq!(open_verifications(&r), vec![mass]);
+}
+
+#[test]
+fn undoing_the_expansion_is_refused_when_a_child_was_decided() {
+    use scissors_core::decisions::{Action, Decision, DecisionId};
+    use scissors_core::SessionError;
+    let (mut s, mass) = mass_session();
+    let snap = s.to_snapshot_bytes();
+    s.decide(&mass, Action::ReviewIndividually, now()).unwrap();
+    let child = open_verifications(&s).remove(0);
+    // A decision on a child that sits earlier in the log than the expansion
+    // (as a merged log from another device could order it).
+    let early = Decision {
+        id: DecisionId("early".into()),
+        card: card_ref(&child),
+        action: Action::LetGo,
+        at: now(),
+        device: DeviceId("ipad".into()),
+        undoes: None,
+    };
+    let mut entries = store_of(&s);
+    let early_bytes = serde_json::to_vec(&serde_json::json!({"v": 1, "d": early})).unwrap();
+    entries.entries.insert(0, early_bytes);
+    let mut r = restore_from(Some(&snap), entries).unwrap();
+    let before = r.log().len();
+    assert!(matches!(
+        r.undo_last(now()),
+        Err(SessionError::CannotUndoGraphChanged)
+    ));
+    assert_eq!(r.log().len(), before);
+}

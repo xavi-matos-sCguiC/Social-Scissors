@@ -1603,3 +1603,130 @@ fn renamed_account_is_the_same_source() {
     assert_eq!(sum.new_cards, 0);
     assert_eq!(sum.added, 0);
 }
+
+// ---- Task 6: review a mass disappearance one by one (§6.7) ----
+
+fn mass_card(count: usize, at: scissors_core::time::Timestamp) -> Card {
+    Card::Verification {
+        kind: VerificationKind::MassDisappearance {
+            source: scissors_core::model::Source::Contacts(phone_account()),
+            count,
+        },
+        records: (0..count)
+            .map(|i| RecordId(format!("contacts:gone{i:02}")))
+            .collect(),
+        at,
+    }
+}
+
+fn is_mass(c: &Card) -> bool {
+    matches!(
+        c,
+        Card::Verification {
+            kind: VerificationKind::MassDisappearance { .. },
+            ..
+        }
+    )
+}
+
+fn session_with_mass_card() -> (scissors_core::Session<MemoryLogStore>, Card) {
+    let mut s = demo_session();
+    let mass = mass_card(25, now());
+    s.absorb(cards_only(vec![mass.clone()])).unwrap();
+    assert_eq!(verification_cards(&s), vec![mass.clone()]);
+    (s, mass)
+}
+
+#[test]
+fn review_one_by_one_expands_the_mass_card() {
+    let (mut s, mass) = session_with_mass_card();
+    assert_eq!(
+        s.decide(&mass, Action::ReviewIndividually, now()).unwrap(),
+        DecideOutcome::Recorded { tasks: 0 }
+    );
+    let cards = verification_cards(&s);
+    assert_eq!(cards.len(), 25);
+    assert!(cards.iter().all(|c| !is_mass(c)));
+    let Card::Verification { records: all, .. } = &mass else {
+        unreachable!()
+    };
+    for (c, r) in cards.iter().zip(all) {
+        assert_eq!(
+            c,
+            &Card::Verification {
+                kind: VerificationKind::Disappeared {
+                    decided_keep_at: None
+                },
+                records: vec![r.clone()],
+                at: now(),
+            }
+        );
+    }
+}
+
+#[test]
+fn review_one_by_one_is_rejected_elsewhere() {
+    let mut s = demo_session();
+    let c = card_named(&s, "Greg Hollis");
+    assert!(matches!(
+        s.decide(&c, Action::ReviewIndividually, now()),
+        Err(SessionError::InvalidDecision(
+            scissors_core::session::InvalidDecision::ActionNotForCard
+        ))
+    ));
+    let one = disappeared("contacts:maya", now());
+    s.absorb(cards_only(vec![one.clone()])).unwrap();
+    assert!(matches!(
+        s.decide(&one, Action::ReviewIndividually, now()),
+        Err(SessionError::InvalidDecision(
+            scissors_core::session::InvalidDecision::ActionNotForCard
+        ))
+    ));
+    assert_eq!(s.log().decisions().len(), 0);
+}
+
+#[test]
+fn undo_review_one_by_one_brings_the_mass_card_back() {
+    let (mut s, mass) = session_with_mass_card();
+    let before = s.graph().clone();
+    s.decide(&mass, Action::ReviewIndividually, now()).unwrap();
+    s.undo_last(now()).unwrap();
+    assert_eq!(verification_cards(&s), vec![mass]);
+    assert_eq!(s.graph(), &before);
+}
+
+#[test]
+fn a_child_decision_is_undone_before_the_expansion() {
+    // Undo is last-in first-out: a child's decision has to be undone first,
+    // after which the expansion can be undone too.
+    let (mut s, mass) = session_with_mass_card();
+    s.decide(&mass, Action::ReviewIndividually, now()).unwrap();
+    let child = verification_cards(&s).remove(0);
+    s.decide(&child, Action::Restore, now()).unwrap();
+    s.undo_last(now()).unwrap();
+    assert_eq!(verification_cards(&s).len(), 25);
+    s.undo_last(now()).unwrap();
+    assert_eq!(verification_cards(&s), vec![mass]);
+}
+
+#[test]
+fn a_repeated_report_of_an_expanded_mass_card_adds_nothing() {
+    let (mut s, mass) = session_with_mass_card();
+    s.decide(&mass, Action::ReviewIndividually, now()).unwrap();
+    s.absorb(cards_only(vec![mass_card(25, now().plus_secs(DAY))]))
+        .unwrap();
+    let cards = verification_cards(&s);
+    assert_eq!(cards.len(), 25);
+    assert!(cards.iter().all(|c| !is_mass(c)));
+}
+
+#[test]
+fn review_one_by_one_labels_the_mass_card() {
+    let (s, mass) = session_with_mass_card();
+    assert_eq!(
+        s.labels(&mass).review_one_by_one.as_deref(),
+        Some("Review one by one")
+    );
+    let c = card_named(&s, "Greg Hollis");
+    assert_eq!(s.labels(&c).review_one_by_one, None);
+}

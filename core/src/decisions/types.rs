@@ -46,6 +46,8 @@ pub enum Action {
     KeepBoth,
     Separate,
     Answer(Answer),
+    /// Mass disappearance only: replace the card with one card per record.
+    ReviewIndividually,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

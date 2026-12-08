@@ -12,6 +12,9 @@ pub struct DirectionLabels {
     pub up: String,
     pub down: String,
     pub down_sub: String,
+    /// A fifth choice, shown as a button under the swipe directions; only a
+    /// mass-disappearance card has one.
+    pub review_one_by_one: Option<String>,
 }
 
 fn source_name(s: &Source) -> &'static str {
@@ -44,6 +47,7 @@ fn make(left: &str, right: &str, down: String, down_sub: String) -> DirectionLab
         up: "Later".into(),
         down,
         down_sub,
+        review_one_by_one: None,
     }
 }
 
@@ -95,10 +99,11 @@ pub fn labels(c: &Card, g: &Graph) -> DirectionLabels {
             };
             let (down, sub) = check_in(source);
             match kind {
-                VerificationKind::Disappeared { .. }
-                | VerificationKind::MassDisappearance { .. } => {
-                    make("Let go", "Restore", down, sub)
-                }
+                VerificationKind::Disappeared { .. } => make("Let go", "Restore", down, sub),
+                VerificationKind::MassDisappearance { .. } => DirectionLabels {
+                    review_one_by_one: Some("Review one by one".into()),
+                    ..make("Let go", "Restore", down, sub)
+                },
                 VerificationKind::Reappeared => make("Cut again", "Keep", down, sub),
                 VerificationKind::ConflictingEdit => {
                     make("Separate", "Keep both", "Compare".into(), sub)

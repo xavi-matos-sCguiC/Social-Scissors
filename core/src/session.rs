@@ -106,6 +106,10 @@ pub enum UndoInfo {
     /// A structural change (merge, let go). Its snapshot is valid only while
     /// the graph is still at `generation`.
     Structural { snap: GraphUndo, generation: u64 },
+    /// A mass disappearance expanded into single cards: the cards this
+    /// expansion added (ones already present are not listed). The graph is
+    /// untouched.
+    Expanded { children: Vec<CardRef> },
 }
 
 // Fields are `pub(crate)` so `persist` can snapshot and rebuild a session.
@@ -143,12 +147,33 @@ fn is_returning_action(a: &Action) -> bool {
 
 /// Actions whose graph effect needs a `GraphUndo` snapshot to be reversed.
 fn has_graph_effect(a: &Action) -> bool {
-    matches!(a, Action::SamePerson(_) | Action::Answer(_) | Action::LetGo)
+    matches!(
+        a,
+        Action::SamePerson(_) | Action::Answer(_) | Action::LetGo | Action::ReviewIndividually
+    )
 }
 
 /// Still to be swiped: undecided, returning, or only answered so far.
 fn is_open(latest: Option<&Decision>) -> bool {
     latest.is_none_or(|d| is_returning_action(&d.action) || matches!(d.action, Action::Answer(_)))
+}
+
+/// The single cards a mass disappearance expands into: one per record, at
+/// the same time, with nothing decided before.
+fn mass_children(mass: &Card) -> Vec<Card> {
+    let Card::Verification { records, at, .. } = mass else {
+        return vec![];
+    };
+    records
+        .iter()
+        .map(|r| Card::Verification {
+            kind: VerificationKind::Disappeared {
+                decided_keep_at: None,
+            },
+            records: vec![r.clone()],
+            at: *at,
+        })
+        .collect()
 }
 
 fn card_nodes(c: &Card, g: &Graph) -> Vec<NodeId> {
@@ -474,6 +499,10 @@ impl<S: LogStore> Session<S> {
     fn apply_undo(&mut self, u: UndoInfo) {
         match u {
             UndoInfo::Structural { snap, .. } => self.restore_snapshot(snap),
+            UndoInfo::Expanded { children } => {
+                self.verifications
+                    .retain(|v| !children.contains(&card_ref(v)));
+            }
             UndoInfo::Answer {
                 node,
                 records,
@@ -594,6 +623,23 @@ impl<S: LogStore> Session<S> {
                 }
                 Ok(Some(structural(undo)))
             }
+            (
+                Card::Verification {
+                    kind: VerificationKind::MassDisappearance { .. },
+                    ..
+                },
+                Action::ReviewIndividually,
+            ) => {
+                let mut children = vec![];
+                for child in mass_children(c) {
+                    let key = card_ref(&child);
+                    if !self.verifications.iter().any(|v| card_ref(v) == key) {
+                        self.verifications.push(child);
+                        children.push(key);
+                    }
+                }
+                Ok(Some(UndoInfo::Expanded { children }))
+            }
             _ => Ok(None),
         }
     }
@@ -610,9 +656,9 @@ impl<S: LogStore> Session<S> {
                 }
                 Card::Merge(_) => matches!(a, A::SamePerson(_) | A::DifferentPeople),
                 Card::Verification { kind, .. } => match kind {
-                    VerificationKind::Disappeared { .. }
-                    | VerificationKind::MassDisappearance { .. } => {
-                        matches!(a, A::Restore | A::LetGo)
+                    VerificationKind::Disappeared { .. } => matches!(a, A::Restore | A::LetGo),
+                    VerificationKind::MassDisappearance { .. } => {
+                        matches!(a, A::Restore | A::LetGo | A::ReviewIndividually)
                     }
                     VerificationKind::Reappeared => matches!(a, A::Keep { .. } | A::Cut { .. }),
                     VerificationKind::ConflictingEdit => {
@@ -877,10 +923,20 @@ impl<S: LogStore> Session<S> {
         if has_graph_effect(&last.action) && !self.undo.contains_key(&last.id) {
             return Err(SessionError::CannotUndoAfterRestart);
         }
-        if let Some(UndoInfo::Structural { generation, .. }) = self.undo.get(&last.id) {
-            if *generation != self.generation {
+        match self.undo.get(&last.id) {
+            Some(UndoInfo::Structural { generation, .. }) if *generation != self.generation => {
                 return Err(SessionError::CannotUndoGraphChanged);
             }
+            // The single cards were already decided on: undoing would drop
+            // them and orphan those decisions. Undo order normally undoes
+            // them first; a merged log can still order them before this one.
+            Some(UndoInfo::Expanded { children }) => {
+                let latest = self.latest_by_card();
+                if children.iter().any(|r| latest.contains_key(r)) {
+                    return Err(SessionError::CannotUndoGraphChanged);
+                }
+            }
+            _ => {}
         }
         let u = Decision {
             id: DecisionId::new_id(&mut self.ids),
@@ -933,6 +989,13 @@ impl<S: LogStore> Session<S> {
                 match v {
                     // A restore or let go settles a disappearance: a later
                     // one is a new occurrence (§6.7).
+                    // Expanded: its single cards stand for it while any is open.
+                    Card::Verification {
+                        kind: VerificationKind::MassDisappearance { .. },
+                        ..
+                    } if d.action == Action::ReviewIndividually => mass_children(v)
+                        .iter()
+                        .any(|c| is_open(latest.get(&card_ref(c)).copied())),
                     Card::Verification {
                         kind:
                             VerificationKind::Disappeared { .. }
