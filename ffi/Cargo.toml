@@ -1,0 +1,19 @@
+[package]
+name = "scissors-ffi"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "scissors_ffi"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+
+[dependencies]
+scissors-core = { path = "../core" }
+uniffi = { version = "0.33", features = ["cli"] }
+thiserror = "1"
+serde_json = "1"
+rand_chacha = "0.3"

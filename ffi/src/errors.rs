@@ -1,0 +1,100 @@
+//! Errors crossing the FFI boundary. Messages never carry record contents.
+
+use scissors_core::decisions::LogError;
+use scissors_core::{RestoreError, SessionError};
+
+/// What a store callback reports when the app's storage fails.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum StoreFailure {
+    #[error("{message}")]
+    Io { message: String },
+}
+
+/// A callback that throws something other than `StoreFailure` (a Python
+/// exception, a Swift error of another type) is reported as a store failure
+/// instead of aborting.
+impl From<uniffi::UnexpectedUniFFICallbackError> for StoreFailure {
+    fn from(e: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        StoreFailure::Io { message: e.reason }
+    }
+}
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum FfiError {
+    #[error("storage failed: {message}")]
+    Store { message: String },
+    #[error("the saved session is from a newer version of the app (format {found})")]
+    TooNew { found: u32 },
+    #[error("the saved session can't be read: {message}")]
+    Corrupt { message: String },
+    /// The snapshot reflects more log entries than the log holds.
+    #[error("the saved session is ahead of the decision log ({applied} applied, {found} found)")]
+    LogBehindSnapshot { applied: u64, found: u64 },
+    #[error("the card refers to people no longer in the graph")]
+    UnknownCard,
+    #[error("no such task")]
+    UnknownTask,
+    #[error("the task can't make that move from its current state")]
+    WrongTaskState,
+    #[error("nothing to undo")]
+    NothingToUndo,
+    #[error("can't undo: {reason}")]
+    CannotUndo { reason: String },
+    #[error("invalid decision: {reason}")]
+    InvalidDecision { reason: String },
+    #[error("entropy must be exactly 32 bytes")]
+    BadEntropy,
+    #[error("internal error: {message}")]
+    Internal { message: String },
+}
+
+impl From<LogError> for FfiError {
+    fn from(e: LogError) -> Self {
+        match e {
+            LogError::Store(s) => FfiError::Store {
+                message: s.to_string(),
+            },
+            LogError::Corrupt { .. } => FfiError::Corrupt {
+                message: e.to_string(),
+            },
+            LogError::DuplicateId(_) => FfiError::Internal {
+                message: "a decision id was reused".into(),
+            },
+        }
+    }
+}
+
+impl From<RestoreError> for FfiError {
+    fn from(e: RestoreError) -> Self {
+        match e {
+            RestoreError::TooNew { found } => FfiError::TooNew { found },
+            RestoreError::Corrupt(message) => FfiError::Corrupt { message },
+            RestoreError::Log(l) => l.into(),
+            RestoreError::LogBehindSnapshot { applied, found } => FfiError::LogBehindSnapshot {
+                applied: applied as u64,
+                found: found as u64,
+            },
+        }
+    }
+}
+
+impl From<SessionError> for FfiError {
+    fn from(e: SessionError) -> Self {
+        match e {
+            SessionError::Log(l) => l.into(),
+            SessionError::NothingToUndo => FfiError::NothingToUndo,
+            SessionError::UnknownCard => FfiError::UnknownCard,
+            SessionError::CannotUndoAfterRestart | SessionError::CannotUndoGraphChanged => {
+                FfiError::CannotUndo {
+                    reason: e.to_string(),
+                }
+            }
+            SessionError::InvalidDecision(reason) => FfiError::InvalidDecision {
+                reason: reason.to_string(),
+            },
+            SessionError::Graph(_) => FfiError::Internal {
+                message: e.to_string(),
+            },
+        }
+    }
+}
