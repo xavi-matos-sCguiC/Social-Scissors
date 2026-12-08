@@ -1730,3 +1730,16 @@ fn review_one_by_one_labels_the_mass_card() {
     let c = card_named(&s, "Greg Hollis");
     assert_eq!(s.labels(&c).review_one_by_one, None);
 }
+
+#[test]
+fn review_one_by_one_handles_a_very_large_mass_card() {
+    let mut s = demo_session();
+    let mass = mass_card(5000, now());
+    s.absorb(cards_only(vec![mass.clone()])).unwrap();
+    s.decide(&mass, Action::ReviewIndividually, now()).unwrap();
+    let cards = verification_cards(&s);
+    assert_eq!(cards.len(), 5000);
+    assert!(cards.iter().all(|c| !is_mass(c)));
+    s.undo_last(now()).unwrap();
+    assert_eq!(verification_cards(&s), vec![mass]);
+}

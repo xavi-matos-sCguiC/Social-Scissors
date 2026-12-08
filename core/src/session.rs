@@ -500,8 +500,8 @@ impl<S: LogStore> Session<S> {
         match u {
             UndoInfo::Structural { snap, .. } => self.restore_snapshot(snap),
             UndoInfo::Expanded { children } => {
-                self.verifications
-                    .retain(|v| !children.contains(&card_ref(v)));
+                let gone: BTreeSet<&CardRef> = children.iter().collect();
+                self.verifications.retain(|v| !gone.contains(&card_ref(v)));
             }
             UndoInfo::Answer {
                 node,
@@ -630,10 +630,12 @@ impl<S: LogStore> Session<S> {
                 },
                 Action::ReviewIndividually,
             ) => {
+                // Hash each card once: a mass card can hold thousands of records.
+                let mut seen: BTreeSet<CardRef> = self.verifications.iter().map(card_ref).collect();
                 let mut children = vec![];
                 for child in mass_children(c) {
                     let key = card_ref(&child);
-                    if !self.verifications.iter().any(|v| card_ref(v) == key) {
+                    if seen.insert(key.clone()) {
                         self.verifications.push(child);
                         children.push(key);
                     }
