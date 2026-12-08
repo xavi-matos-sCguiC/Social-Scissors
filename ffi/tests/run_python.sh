@@ -31,3 +31,6 @@ cargo run -q -p scissors-ffi --bin uniffi-bindgen -- \
 cp "$target/debug/$lib" "$out/"
 
 PYTHONPATH="$out" python3 -m unittest discover -s ffi/tests/python -t ffi/tests/python -v
+
+# The Swift bindings come from the same library; check them too.
+"$root/ffi/tests/check_swift_bindings.sh"
