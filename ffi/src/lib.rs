@@ -23,6 +23,9 @@ pub use views::{
     ActionInput, BreakView, CardKindView, CardView, ChannelView, DecideResult, FrequencyView,
     GuardAnimation, GuardView, LabelsView, PersonView,
 };
+pub use views::{
+    ClaimView, PreconditionView, ProcessingPlanView, TaskErrorInput, TaskKindView, TaskView,
+};
 
 uniffi::setup_scaffolding!();
 

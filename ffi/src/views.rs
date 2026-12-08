@@ -3,20 +3,24 @@
 //! `source_label`, `guard_copy`, `break_copy`, the signal reason texts);
 //! nothing here words user copy. Nothing here logs record contents.
 
+use scissors_core::config::RETRY_JITTER;
 use scissors_core::decisions::{Action, LogStore, MergeResolution};
 use scissors_core::deck::batch::CardPool;
 use scissors_core::deck::cards::{
-    card_ref, card_title, network_from_key, Card, CardKind, CardRef, VerificationKind,
+    card_ref, card_title, network_from_key, network_key, Card, CardKind, CardRef, VerificationKind,
 };
 use scissors_core::deck::labels::{source_label, DirectionLabels};
 use scissors_core::graph::Graph;
 use scissors_core::guards::{break_copy, guard_copy, BreakKind, Guard};
+use scissors_core::links::LinkConfidence;
 use scissors_core::model::{
     AccountRef, Answer, Channel, FrequencyAnswer, NodeId, Record, RecordId, Source,
 };
 use scissors_core::signals::bots::{assess_bot, bot_reason_text};
 use scissors_core::signals::duplicates::evidence_text;
 use scissors_core::signals::freshness::{familiar_reason_text, freshness, Freshness};
+use scissors_core::tasks::queue::{ClaimOutcome, Precondition, PreconditionCheck, ProcessingPlan};
+use scissors_core::tasks::{task_label, Task, TaskError, TaskId, TaskKind, TaskMode, TaskState};
 use scissors_core::time::Timestamp;
 use scissors_core::{DecideOutcome, Session};
 
@@ -518,6 +522,398 @@ impl ScissorsSession {
     }
 }
 
+/// A task's kind, flattened for the app. Kinds with no step of their own for
+/// the app (marking, saving answers, Telegram contact removal) are `Other`;
+/// the label says what they are.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum TaskKindView {
+    Backup {
+        record_ids: Vec<String>,
+    },
+    DeleteContact {
+        record_id: String,
+        combine_copy: bool,
+    },
+    RestoreContact {
+        record_id: String,
+    },
+    CombineContacts {
+        into_account: String,
+        record_ids: Vec<String>,
+    },
+    PlatformLink {
+        record_ids: Vec<String>,
+    },
+    SoftLink {
+        record_ids: Vec<String>,
+    },
+    ApiReport {
+        record_id: String,
+        network: String,
+    },
+    /// `confidence` is "stable_id", "handle" or "find_manually" (also when
+    /// there is no url).
+    LinkOut {
+        record_id: String,
+        network: String,
+        url: Option<String>,
+        confidence: String,
+    },
+    ManualContactRemoval {
+        record_id: String,
+        account: String,
+    },
+    VerifyRemoval {
+        record_id: String,
+    },
+    Other {
+        label: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TaskView {
+    pub id: String,
+    pub kind: TaskKindView,
+    /// The core's wording, e.g. "Delete from Contacts".
+    pub label: String,
+    pub needs_user: bool,
+    /// Stable lowercase name: "pending", "claimed", "running", "done",
+    /// "waiting", "retry_at", "couldnt_finish", "cancelled", "opened",
+    /// "skipped", "sent_unconfirmed", "recheck_after_undo".
+    pub state: String,
+    /// Why a task couldn't finish; `None` in every other state.
+    pub detail: Option<String>,
+}
+
+/// 1:1 with the core `TaskError`; networks are `network_key` strings.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum TaskErrorInput {
+    Offline,
+    Transient,
+    RateLimited { retry_after_secs: i64 },
+    AuthExpired { network: String },
+    Forbidden { network: String },
+    NotFound,
+    UnknownOutcome,
+    ChangedSinceDecision,
+    PermissionDenied,
+}
+
+/// What the app found when it re-read the record right before claiming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PreconditionView {
+    Ok,
+    AlreadyGone,
+    Changed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ClaimView {
+    Run,
+    AlreadyDone,
+    StoppedForVerification,
+    Undone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ProcessingPlanView {
+    /// Tasks that may run in parallel.
+    pub background: Vec<String>,
+    /// Tasks that need the user, one at a time, oldest first.
+    pub user_steps: Vec<String>,
+    /// Tasks of undone decisions to claim for a re-check (they never run).
+    pub recheck: Vec<String>,
+}
+
+impl From<PreconditionView> for Precondition {
+    fn from(p: PreconditionView) -> Self {
+        match p {
+            PreconditionView::Ok => Precondition::Ok,
+            PreconditionView::AlreadyGone => Precondition::AlreadyGone,
+            PreconditionView::Changed => Precondition::Changed,
+        }
+    }
+}
+
+impl From<ClaimOutcome> for ClaimView {
+    fn from(c: ClaimOutcome) -> Self {
+        match c {
+            ClaimOutcome::Run => ClaimView::Run,
+            ClaimOutcome::AlreadyDone => ClaimView::AlreadyDone,
+            ClaimOutcome::StoppedForVerification => ClaimView::StoppedForVerification,
+            ClaimOutcome::Undone => ClaimView::Undone,
+        }
+    }
+}
+
+fn task_ids(ids: Vec<TaskId>) -> Vec<String> {
+    ids.into_iter().map(|t| t.0).collect()
+}
+
+impl From<ProcessingPlan> for ProcessingPlanView {
+    fn from(p: ProcessingPlan) -> Self {
+        ProcessingPlanView {
+            background: task_ids(p.background),
+            user_steps: task_ids(p.user_serial),
+            recheck: task_ids(p.recheck),
+        }
+    }
+}
+
+impl TryFrom<TaskErrorInput> for TaskError {
+    type Error = FfiError;
+    fn try_from(e: TaskErrorInput) -> Result<Self, FfiError> {
+        let net = |k: &str| network_from_key(k).ok_or_else(|| invalid("unknown network"));
+        Ok(match e {
+            TaskErrorInput::Offline => TaskError::Offline,
+            TaskErrorInput::Transient => TaskError::Transient,
+            TaskErrorInput::RateLimited { retry_after_secs } => {
+                TaskError::RateLimited { retry_after_secs }
+            }
+            TaskErrorInput::AuthExpired { network } => TaskError::AuthExpired(net(&network)?),
+            TaskErrorInput::Forbidden { network } => TaskError::Forbidden(net(&network)?),
+            TaskErrorInput::NotFound => TaskError::NotFound,
+            TaskErrorInput::UnknownOutcome => TaskError::UnknownOutcome,
+            TaskErrorInput::ChangedSinceDecision => TaskError::ChangedSinceDecision,
+            TaskErrorInput::PermissionDenied => TaskError::PermissionDenied,
+        })
+    }
+}
+
+/// The app switches on these strings: never rename them.
+pub(crate) fn state_name(s: &TaskState) -> &'static str {
+    match s {
+        TaskState::Pending => "pending",
+        TaskState::Claimed { .. } => "claimed",
+        TaskState::Running { .. } => "running",
+        TaskState::Done => "done",
+        TaskState::Waiting(_) => "waiting",
+        TaskState::RetryAt { .. } => "retry_at",
+        TaskState::CouldntFinish { .. } => "couldnt_finish",
+        TaskState::Cancelled => "cancelled",
+        TaskState::Opened => "opened",
+        TaskState::Skipped => "skipped",
+        TaskState::SentUnconfirmed => "sent_unconfirmed",
+        TaskState::RecheckAfterUndo => "recheck_after_undo",
+    }
+}
+
+pub(crate) fn confidence_name(c: LinkConfidence) -> &'static str {
+    match c {
+        LinkConfidence::StableId => "stable_id",
+        LinkConfidence::Handle => "handle",
+        LinkConfidence::FindManually => "find_manually",
+    }
+}
+
+fn ids_of(records: &[RecordId]) -> Vec<String> {
+    records.iter().map(|r| r.0.clone()).collect()
+}
+
+pub(crate) fn task_kind_view(t: &Task, g: &Graph) -> TaskKindView {
+    match &t.kind {
+        TaskKind::Backup { records } => TaskKindView::Backup {
+            record_ids: ids_of(records),
+        },
+        TaskKind::DeleteContact {
+            record,
+            combine_copy,
+        } => TaskKindView::DeleteContact {
+            record_id: record.0.clone(),
+            combine_copy: *combine_copy,
+        },
+        TaskKind::RestoreContact { record } => TaskKindView::RestoreContact {
+            record_id: record.0.clone(),
+        },
+        TaskKind::CombineContacts { into, records } => TaskKindView::CombineContacts {
+            into_account: into.id.clone(),
+            record_ids: ids_of(records),
+        },
+        TaskKind::PlatformLink { records } => TaskKindView::PlatformLink {
+            record_ids: ids_of(records),
+        },
+        TaskKind::SoftLink { records, .. } => TaskKindView::SoftLink {
+            record_ids: ids_of(records),
+        },
+        TaskKind::ApiReport { record, network } => TaskKindView::ApiReport {
+            record_id: record.0.clone(),
+            network: network_key(*network).into(),
+        },
+        TaskKind::LinkOut {
+            record,
+            network,
+            link,
+            ..
+        } => TaskKindView::LinkOut {
+            record_id: record.0.clone(),
+            network: network_key(*network).into(),
+            url: link.as_ref().map(|l| l.url.clone()),
+            confidence: confidence_name(
+                link.as_ref()
+                    .map_or(LinkConfidence::FindManually, |l| l.confidence),
+            )
+            .into(),
+        },
+        TaskKind::ManualContactRemoval { record, account } => TaskKindView::ManualContactRemoval {
+            record_id: record.0.clone(),
+            account: account.id.clone(),
+        },
+        TaskKind::VerifyRemoval { record, .. } => TaskKindView::VerifyRemoval {
+            record_id: record.0.clone(),
+        },
+        TaskKind::DeleteTelegramContact { .. }
+        | TaskKind::MarkKept { .. }
+        | TaskKind::MarkSeparate { .. }
+        | TaskKind::SaveAnswer { .. } => TaskKindView::Other {
+            label: task_label(t, g),
+        },
+    }
+}
+
+pub(crate) fn task_view(t: &Task, g: &Graph) -> TaskView {
+    TaskView {
+        id: t.id.0.clone(),
+        kind: task_kind_view(t, g),
+        label: task_label(t, g),
+        needs_user: t.mode == TaskMode::NeedsUser,
+        state: state_name(&t.state).into(),
+        detail: match &t.state {
+            TaskState::CouldntFinish { reason } => Some(reason.clone()),
+            _ => None,
+        },
+    }
+}
+
+/// The app's re-read of the record, as the core's precondition check.
+struct AppCheck(Precondition);
+
+impl PreconditionCheck for AppCheck {
+    fn check(&self, _: &Task) -> Precondition {
+        self.0
+    }
+}
+
+/// The core takes retry jitter as an argument and owns no entropy. The FFI
+/// has none to spare for this, so it spreads retries deterministically by
+/// task id: the same task always backs off the same way, different tasks
+/// differ, all within `RETRY_JITTER`.
+fn jitter_for(id: &TaskId) -> f64 {
+    let h =
+        id.0.bytes()
+            .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+    RETRY_JITTER * f64::from(h % 1000) / 1000.0
+}
+
+#[uniffi::export]
+impl ScissorsSession {
+    /// Every task, oldest first.
+    pub fn tasks(&self) -> Vec<TaskView> {
+        // A poisoned lock can't be reported here; the next fallible call will.
+        let Ok(mut st) = self.lock() else {
+            return Vec::new();
+        };
+        let st = &mut *st;
+        let tasks: Vec<Task> = st.session.queue().tasks().to_vec();
+        tasks
+            .iter()
+            .map(|t| task_view(t, st.session.graph()))
+            .collect()
+    }
+
+    /// Tells the queue the app is about to run tasks and returns what may
+    /// start. Writes the snapshot before returning (R10).
+    pub fn start_processing(&self) -> Result<ProcessingPlanView, FfiError> {
+        let mut st = self.lock()?;
+        let device = st.session.device().clone();
+        let plan = st.session.queue().start_processing(&device);
+        st.persist()?;
+        Ok(plan.into())
+    }
+
+    /// Claims a task after the app re-read its record: `precondition` is
+    /// what it found. `Run` means go ahead and report back with
+    /// `task_succeeded` or `task_failed`. Writes the snapshot before
+    /// returning (R10).
+    pub fn claim(
+        &self,
+        task_id: String,
+        precondition: PreconditionView,
+    ) -> Result<ClaimView, FfiError> {
+        let mut st = self.lock()?;
+        let device = st.session.device().clone();
+        let check = AppCheck(precondition.into());
+        let outcome = st
+            .session
+            .queue()
+            .claim_and_check(&TaskId(task_id), &device, &check)?;
+        st.persist()?;
+        Ok(outcome.into())
+    }
+
+    /// The claimed task finished. Writes the snapshot before returning (R10).
+    pub fn task_succeeded(&self, task_id: String) -> Result<(), FfiError> {
+        let mut st = self.lock()?;
+        st.session.queue().on_success(&TaskId(task_id))?;
+        st.persist()
+    }
+
+    /// The claimed task failed; `now` is Unix seconds and times the retry.
+    /// Writes the snapshot before returning (R10).
+    pub fn task_failed(
+        &self,
+        task_id: String,
+        error: TaskErrorInput,
+        now: i64,
+    ) -> Result<(), FfiError> {
+        let error = TaskError::try_from(error)?;
+        let id = TaskId(task_id);
+        let mut st = self.lock()?;
+        st.session
+            .queue()
+            .on_error(&id, error, Timestamp(now), jitter_for(&id))?;
+        st.persist()
+    }
+
+    /// The user was sent out to a network or to Contacts. Writes the
+    /// snapshot before returning (R10).
+    pub fn mark_opened(&self, task_id: String) -> Result<(), FfiError> {
+        let mut st = self.lock()?;
+        st.session.queue().mark_opened(&TaskId(task_id))?;
+        st.persist()
+    }
+
+    /// The user says they did the step. Writes the snapshot before returning (R10).
+    pub fn mark_done(&self, task_id: String) -> Result<(), FfiError> {
+        let mut st = self.lock()?;
+        st.session.queue().mark_done(&TaskId(task_id))?;
+        st.persist()
+    }
+
+    /// The user skipped the step. Writes the snapshot before returning (R10).
+    pub fn mark_skipped(&self, task_id: String) -> Result<(), FfiError> {
+        let mut st = self.lock()?;
+        st.session.queue().mark_skipped(&TaskId(task_id))?;
+        st.persist()
+    }
+
+    /// Tasks whose retry time has come; claim each to run it again.
+    pub fn due_retries(&self, now: i64) -> Vec<String> {
+        let Ok(mut st) = self.lock() else {
+            return Vec::new();
+        };
+        task_ids(st.session.queue().due_retries(Timestamp(now)))
+    }
+
+    /// Tasks not yet settled.
+    pub fn pending_count(&self) -> u32 {
+        let Ok(mut st) = self.lock() else {
+            return 0;
+        };
+        u32::try_from(st.session.queue().pending_count()).unwrap_or(u32::MAX)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -893,5 +1289,247 @@ mod tests {
         assert!(!p.read_only);
         assert!(p.default_avatar);
         assert_eq!(p.handle.as_deref(), Some("rosa"));
+    }
+
+    #[test]
+    fn task_error_mapping_is_total() {
+        let masto = Network::Mastodon;
+        let table = [
+            (TaskErrorInput::Offline, TaskError::Offline),
+            (TaskErrorInput::Transient, TaskError::Transient),
+            (
+                TaskErrorInput::RateLimited {
+                    retry_after_secs: 90,
+                },
+                TaskError::RateLimited {
+                    retry_after_secs: 90,
+                },
+            ),
+            (
+                TaskErrorInput::AuthExpired {
+                    network: "mastodon".into(),
+                },
+                TaskError::AuthExpired(masto),
+            ),
+            (
+                TaskErrorInput::Forbidden {
+                    network: "mastodon".into(),
+                },
+                TaskError::Forbidden(masto),
+            ),
+            (TaskErrorInput::NotFound, TaskError::NotFound),
+            (TaskErrorInput::UnknownOutcome, TaskError::UnknownOutcome),
+            (
+                TaskErrorInput::ChangedSinceDecision,
+                TaskError::ChangedSinceDecision,
+            ),
+            (
+                TaskErrorInput::PermissionDenied,
+                TaskError::PermissionDenied,
+            ),
+        ];
+        for (input, expected) in table {
+            assert_eq!(TaskError::try_from(input.clone()).unwrap(), expected);
+        }
+        for bad in [
+            TaskErrorInput::AuthExpired {
+                network: "myspace".into(),
+            },
+            TaskErrorInput::Forbidden { network: "".into() },
+        ] {
+            assert!(matches!(
+                TaskError::try_from(bad),
+                Err(FfiError::InvalidDecision { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn precondition_and_claim_mapping_is_total() {
+        let pre = [
+            (PreconditionView::Ok, Precondition::Ok),
+            (PreconditionView::AlreadyGone, Precondition::AlreadyGone),
+            (PreconditionView::Changed, Precondition::Changed),
+        ];
+        for (view, core) in pre {
+            assert_eq!(Precondition::from(view), core);
+        }
+        let claims = [
+            (ClaimOutcome::Run, ClaimView::Run),
+            (ClaimOutcome::AlreadyDone, ClaimView::AlreadyDone),
+            (
+                ClaimOutcome::StoppedForVerification,
+                ClaimView::StoppedForVerification,
+            ),
+            (ClaimOutcome::Undone, ClaimView::Undone),
+        ];
+        for (core, view) in claims {
+            assert_eq!(ClaimView::from(core), view);
+        }
+    }
+
+    #[test]
+    fn task_state_names_are_stable() {
+        use scissors_core::model::DeviceId;
+        let table = [
+            (TaskState::Pending, "pending"),
+            (
+                TaskState::Claimed {
+                    device: DeviceId("d".into()),
+                },
+                "claimed",
+            ),
+            (TaskState::Running { attempt: 1 }, "running"),
+            (TaskState::Done, "done"),
+            (
+                TaskState::Waiting(scissors_core::tasks::WaitReason::User),
+                "waiting",
+            ),
+            (
+                TaskState::RetryAt {
+                    attempt: 1,
+                    at: now(),
+                },
+                "retry_at",
+            ),
+            (
+                TaskState::CouldntFinish { reason: "x".into() },
+                "couldnt_finish",
+            ),
+            (TaskState::Cancelled, "cancelled"),
+            (TaskState::Opened, "opened"),
+            (TaskState::Skipped, "skipped"),
+            (TaskState::SentUnconfirmed, "sent_unconfirmed"),
+            (TaskState::RecheckAfterUndo, "recheck_after_undo"),
+        ];
+        for (state, name) in table {
+            assert_eq!(state_name(&state), name);
+        }
+    }
+
+    #[test]
+    fn link_confidence_names_are_stable() {
+        assert_eq!(confidence_name(LinkConfidence::StableId), "stable_id");
+        assert_eq!(confidence_name(LinkConfidence::Handle), "handle");
+        assert_eq!(
+            confidence_name(LinkConfidence::FindManually),
+            "find_manually"
+        );
+    }
+
+    #[test]
+    fn retry_jitter_stays_within_bounds_and_varies() {
+        let js: Vec<f64> = (0..50)
+            .map(|i| jitter_for(&TaskId(format!("task-{i}"))))
+            .collect();
+        assert!(js.iter().all(|j| (0.0..RETRY_JITTER).contains(j)));
+        assert!(js.windows(2).any(|w| w[0] != w[1]));
+    }
+
+    mod restart {
+        use super::*;
+        use crate::{LogStoreCallback, SessionConfig, SnapshotStoreCallback, StoreFailure};
+        use scissors_core::integrity::Reconciliation;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct MemLog(Mutex<Vec<Vec<u8>>>);
+        impl LogStoreCallback for MemLog {
+            fn append_durable(&self, e: Vec<u8>) -> Result<(), StoreFailure> {
+                self.0.lock().unwrap().push(e);
+                Ok(())
+            }
+            fn read_all(&self) -> Result<Vec<Vec<u8>>, StoreFailure> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+        }
+        #[derive(Default)]
+        struct MemSnaps(Mutex<Option<Vec<u8>>>);
+        impl SnapshotStoreCallback for MemSnaps {
+            fn read(&self) -> Result<Option<Vec<u8>>, StoreFailure> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+            fn write_atomic(&self, b: Vec<u8>) -> Result<(), StoreFailure> {
+                *self.0.lock().unwrap() = Some(b);
+                Ok(())
+            }
+        }
+
+        fn open(log: &Arc<MemLog>, snaps: &Arc<MemSnaps>) -> Arc<ScissorsSession> {
+            let config = SessionConfig {
+                device_id: "d".into(),
+                default_country: "US".into(),
+                batch_seed: 3,
+            };
+            ScissorsSession::open(config, log.clone(), snaps.clone(), vec![5; 32]).unwrap()
+        }
+
+        fn state(s: &ScissorsSession, id: &str) -> String {
+            s.tasks().into_iter().find(|t| t.id == id).unwrap().state
+        }
+
+        /// Plan-1 Critical 2 through the FFI: a report that was running when
+        /// the app died may have been sent, so after reopening it is "sent,
+        /// not confirmed" and is never offered, claimed or retried again.
+        /// Written in Rust because the FFI can't take in network records yet.
+        #[test]
+        fn restart_mid_report_is_never_resent() {
+            let (log, snaps) = (Arc::new(MemLog::default()), Arc::new(MemSnaps::default()));
+            let session = open(&log, &snaps);
+            let mut bot = record("bot", Source::Network(Network::Mastodon));
+            bot.account_created = Some(Timestamp(now().0 - 86_400 * 5));
+            bot.default_avatar = true;
+            bot.phones.clear();
+            {
+                let mut st = session.inner.lock().unwrap();
+                st.session
+                    .absorb(Reconciliation {
+                        added: vec![bot],
+                        updated: vec![],
+                        verified_cuts: vec![],
+                        cards: vec![],
+                        os_joined: vec![],
+                    })
+                    .unwrap();
+            }
+            let cards = session.next_batch(now().0).unwrap();
+            let card = cards
+                .iter()
+                .find(|c| c.kind == CardKindView::Bot)
+                .expect("a bot card");
+            let cut = ActionInput::Cut {
+                confirmed: true,
+                report: true,
+                already_removed_on: None,
+            };
+            session.decide(card.handle.clone(), cut, now().0).unwrap();
+            let report = session
+                .tasks()
+                .into_iter()
+                .find(|t| matches!(t.kind, TaskKindView::ApiReport { .. }))
+                .expect("a report task");
+            let plan = session.start_processing().unwrap();
+            assert!(plan.background.contains(&report.id));
+            assert_eq!(
+                session
+                    .claim(report.id.clone(), PreconditionView::Ok)
+                    .unwrap(),
+                ClaimView::Run
+            );
+            assert_eq!(state(&session, &report.id), "running");
+
+            // The app dies; the next launch reopens from the stores.
+            let reopened = open(&log, &snaps);
+            assert_eq!(state(&reopened, &report.id), "sent_unconfirmed");
+            let plan = reopened.start_processing().unwrap();
+            for list in [&plan.background, &plan.user_steps, &plan.recheck] {
+                assert!(!list.contains(&report.id));
+            }
+            assert!(reopened.due_retries(i64::MAX).is_empty());
+            assert!(matches!(
+                reopened.claim(report.id.clone(), PreconditionView::Ok),
+                Err(FfiError::WrongTaskState)
+            ));
+        }
     }
 }

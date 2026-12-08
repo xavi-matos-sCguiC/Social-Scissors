@@ -225,6 +225,11 @@ impl<S: LogStore> Session<S> {
         &self.graph
     }
 
+    /// The device this session runs on, for claiming tasks.
+    pub fn device(&self) -> &DeviceId {
+        &self.device
+    }
+
     pub fn log(&self) -> &DecisionLog<S> {
         &self.log
     }

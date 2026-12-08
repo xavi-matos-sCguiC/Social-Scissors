@@ -1,6 +1,7 @@
 //! Errors crossing the FFI boundary. Messages never carry record contents.
 
 use scissors_core::decisions::LogError;
+use scissors_core::tasks::queue::QueueError;
 use scissors_core::{RestoreError, SessionError};
 
 /// What a store callback reports when the app's storage fails.
@@ -95,6 +96,15 @@ impl From<SessionError> for FfiError {
             SessionError::Graph(_) => FfiError::Internal {
                 message: e.to_string(),
             },
+        }
+    }
+}
+
+impl From<QueueError> for FfiError {
+    fn from(e: QueueError) -> Self {
+        match e {
+            QueueError::UnknownTask(_) => FfiError::UnknownTask,
+            QueueError::NotClaimable(_) | QueueError::WrongState(_) => FfiError::WrongTaskState,
         }
     }
 }
