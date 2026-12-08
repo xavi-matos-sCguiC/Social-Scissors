@@ -19,7 +19,7 @@ use crate::deck::cards::{
 use crate::deck::labels::{labels, DirectionLabels};
 use crate::graph::{Graph, GraphError};
 use crate::guards::{guard_for, BreakKind, Guard, GuardSession};
-use crate::integrity::Reconciliation;
+use crate::integrity::{self, in_source, ReadScope, Reconciliation, SourceSummary};
 use crate::model::{Answer, DeviceId, Node, NodeId, Record, RecordId, Source};
 use crate::persist::ReplayReport;
 use crate::signals::duplicates::{find_merge_suggestions_excluding, MergeSuggestion};
@@ -130,6 +130,10 @@ pub struct Session<S: LogStore> {
     /// Decisions can't change the graph between a decision and its undo,
     /// because undo is last-in first-out.
     pub(crate) generation: u64,
+    /// The last final decision about each record a verified cut removed from
+    /// the graph, so a re-read that finds it again can tell it reappeared.
+    /// Cleared when the record comes back.
+    pub(crate) removed_decisions: BTreeMap<RecordId, (Action, Timestamp)>,
 }
 
 /// Later and Check hand the card back; it returns marked "Back from earlier".
@@ -188,6 +192,7 @@ impl<S: LogStore> Session<S> {
             verifications: vec![],
             undo: BTreeMap::new(),
             generation: 0,
+            removed_decisions: BTreeMap::new(),
         }
     }
 
@@ -245,6 +250,128 @@ impl<S: LogStore> Session<S> {
             }
         }
         decided
+    }
+
+    /// The latest final decision about each record in the graph: on the card
+    /// of the node that holds it now, or Keep or Cut on a reappeared card for
+    /// it, whichever was logged last. Later, Check and answers are not final.
+    fn record_decisions(&self) -> BTreeMap<RecordId, (Action, Timestamp)> {
+        let order: BTreeMap<&DecisionId, usize> = self
+            .log
+            .decisions()
+            .into_iter()
+            .enumerate()
+            .map(|(i, d)| (&d.id, i))
+            .collect();
+        let mut out: BTreeMap<RecordId, (usize, &Decision)> = BTreeMap::new();
+        for (r, d) in self.latest_by_card() {
+            if is_open(Some(d)) {
+                continue;
+            }
+            let records: &[RecordId] = match &r {
+                CardRef::Node(n) => match self.graph.node(n) {
+                    Some(n) => &n.records,
+                    None => continue,
+                },
+                CardRef::Verification(_)
+                    if matches!(d.action, Action::Keep { .. } | Action::Cut { .. }) =>
+                {
+                    match self.verifications.iter().find(|v| card_ref(v) == r) {
+                        Some(Card::Verification {
+                            kind: VerificationKind::Reappeared,
+                            records,
+                            ..
+                        }) => records,
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            let i = order.get(&d.id).copied().unwrap_or(0);
+            for rec in records {
+                if out.get(rec).is_none_or(|(j, _)| *j < i) {
+                    out.insert(rec.clone(), (i, d));
+                }
+            }
+        }
+        out.into_iter()
+            .map(|(r, (_, d))| (r, (d.action.clone(), d.at)))
+            .collect()
+    }
+
+    /// True while a removal of the record (delete, Telegram delete, or a
+    /// link-out that removes a connection) is unsettled.
+    fn has_pending_cut(&self, r: &RecordId) -> bool {
+        self.queue.tasks().iter().any(|t| {
+            let removes = match &t.kind {
+                TaskKind::LinkOut {
+                    action: LinkOutAction::Refollow,
+                    ..
+                } => false,
+                TaskKind::DeleteContact { record, .. }
+                | TaskKind::DeleteTelegramContact { record }
+                | TaskKind::LinkOut { record, .. } => record == r,
+                _ => false,
+            };
+            removes && !t.state.is_settled()
+        })
+    }
+
+    /// Takes in a re-read of a whole source (one contacts account or one
+    /// network): compares it with what the graph holds for that source,
+    /// absorbs the result and says what changed (§6.7).
+    ///
+    /// With [`ReadScope::Limited`] only the records given were seen, so the
+    /// rest of the source is assumed unchanged and nothing is reported as
+    /// gone; new and edited records are still taken in.
+    pub fn reconcile_source(
+        &mut self,
+        source: &Source,
+        fresh: Vec<Record>,
+        scope: ReadScope,
+        now: Timestamp,
+    ) -> Result<SourceSummary, SessionError> {
+        let known: Vec<&Record> = self
+            .graph
+            .all_records()
+            .filter(|r| in_source(r, source))
+            .collect();
+        let fresh = match scope {
+            ReadScope::Full => fresh,
+            ReadScope::Limited => {
+                let seen: BTreeSet<&RecordId> = fresh.iter().map(|r| &r.id).collect();
+                let unseen: Vec<Record> = known
+                    .iter()
+                    .filter(|r| !seen.contains(&r.id))
+                    .map(|r| (*r).clone())
+                    .collect();
+                let mut all = fresh;
+                all.extend(unseen);
+                all
+            }
+        };
+        let in_graph = self.record_decisions();
+        let decided = |r: &RecordId| {
+            if self.graph.record(r).is_some() {
+                in_graph.get(r).cloned()
+            } else {
+                self.removed_decisions.get(r).cloned()
+            }
+        };
+        let pending_cut = |r: &RecordId| self.has_pending_cut(r);
+        let rec = integrity::reconcile(source, &known, &fresh, &decided, &pending_cut, now);
+        let summary = SourceSummary {
+            added: rec.added.len(),
+            updated: rec.updated.len(),
+            verified_cuts: rec.verified_cuts.len(),
+            new_cards: 0,
+        };
+        let before = self.verifications.len();
+        self.absorb(rec)?;
+        Ok(SourceSummary {
+            new_cards: self.verifications.len() - before,
+            ..summary
+        })
     }
 
     /// Every candidate card: open node cards, merge suggestions, and stored
@@ -645,6 +772,16 @@ impl<S: LogStore> Session<S> {
         if let Some(snap) = self.undo.remove(target) {
             self.apply_undo(snap);
         }
+        // A removed record no longer carries an undone decision.
+        let undone = self
+            .log
+            .decisions()
+            .into_iter()
+            .find(|d| &d.id == target)
+            .map(|d| (d.action.clone(), d.at));
+        if let Some(u) = undone {
+            self.removed_decisions.retain(|_, d| *d != u);
+        }
         // Tasks still running are settled by the queue when they finish.
         self.queue.undo(target, &self.graph);
     }
@@ -775,6 +912,8 @@ impl<S: LogStore> Session<S> {
             self.generation += 1;
         }
         for rec in r.added {
+            // Back in the graph: its own cards carry its decisions again.
+            self.removed_decisions.remove(&rec.id);
             self.graph.insert_record(rec);
         }
         for (_, new) in r.updated {
@@ -841,11 +980,21 @@ impl<S: LogStore> Session<S> {
                 self.graph.merge(&nodes)?;
             }
         }
+        // Read before any removal: removing one record of a merged node must
+        // not hide the node's decision from the others.
+        let decisions = if r.verified_cuts.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.record_decisions()
+        };
         for id in r.verified_cuts {
             self.queue.mark_verified(&id);
             // An undone cut that had already run is being restored: the
             // person stays in the graph.
             if !self.queue.is_restoring(&id) {
+                if let Some(d) = decisions.get(&id) {
+                    self.removed_decisions.insert(id.clone(), d.clone());
+                }
                 self.graph.remove_record(&id);
             }
         }

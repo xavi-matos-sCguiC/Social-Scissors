@@ -1243,3 +1243,363 @@ fn reappearing_again_after_a_second_cut_is_a_new_card() {
     s.absorb(cards_only(vec![second.clone()])).unwrap();
     assert_eq!(verification_cards(&s), vec![second]);
 }
+
+// --- reconcile_source: one entry point for a whole-source re-read (§6.7) ---
+
+use scissors_core::integrity::{ReadScope, SourceSummary};
+use scissors_core::model::{Record, Source};
+
+fn phone_source() -> Source {
+    Source::Contacts(phone_account())
+}
+
+/// Every phone contact in the graph now, minus `without`.
+fn phone_contacts(s: &scissors_core::Session<MemoryLogStore>, without: &[&str]) -> Vec<Record> {
+    s.graph()
+        .all_records()
+        .filter(|r| matches!(r.source, Source::Contacts(_)))
+        .filter(|r| !without.contains(&r.id.0.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn new_contact(id: &str, name: &str) -> Record {
+    person(id, phone_source(), Some(name))
+}
+
+/// Marks every unsettled removal of `rec` done, as if the user finished it.
+fn finish_removals(s: &mut scissors_core::Session<MemoryLogStore>, rec: &str) {
+    let ids: Vec<_> = s
+        .queue()
+        .tasks()
+        .iter()
+        .filter(|t| {
+            matches!(&t.kind, TaskKind::DeleteContact { record, .. } if record.0 == rec)
+                && t.state == TaskState::Pending
+        })
+        .map(|t| t.id.clone())
+        .collect();
+    assert!(!ids.is_empty(), "no pending removal of {rec}");
+    for id in ids {
+        s.queue().mark_done(&id).unwrap();
+    }
+}
+
+fn reappeared_records(s: &scissors_core::Session<MemoryLogStore>) -> Vec<Vec<RecordId>> {
+    verification_cards(s)
+        .into_iter()
+        .filter_map(|c| match c {
+            Card::Verification {
+                kind: VerificationKind::Reappeared,
+                records,
+                ..
+            } => Some(records),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A full read of the phone account: what the graph holds, minus `without`,
+/// plus `extra`.
+fn full(
+    s: &mut scissors_core::Session<MemoryLogStore>,
+    without: &[&str],
+    extra: &[Record],
+) -> SourceSummary {
+    let mut fresh = phone_contacts(s, without);
+    fresh.extend(extra.iter().cloned());
+    s.reconcile_source(&phone_source(), fresh, ReadScope::Full, now())
+        .unwrap()
+}
+
+#[test]
+fn reappeared_contact_after_verified_cut_gets_a_card() {
+    let mut s = demo_session();
+    let greg = card_named(&s, "Greg Hollis");
+    s.decide(&greg, cut_confirmed(), now()).unwrap();
+    finish_removals(&mut s, "contacts:greg");
+    let back = s
+        .graph()
+        .record(&RecordId("contacts:greg".into()))
+        .cloned()
+        .unwrap();
+
+    let gone = full(&mut s, &["contacts:greg"], &[]);
+    assert_eq!(gone.verified_cuts, 1);
+    assert_eq!(gone.new_cards, 0);
+    assert!(s.graph().record(&back.id).is_none());
+
+    let again = full(&mut s, &[], std::slice::from_ref(&back));
+    assert_eq!(again.added, 1);
+    assert_eq!(again.new_cards, 1);
+    assert_eq!(reappeared_records(&s), vec![vec![back.id]]);
+}
+
+#[test]
+fn reappeared_after_merge_uses_the_merged_nodes_decision() {
+    use scissors_core::signals::duplicates::MergeSuggestion;
+    let mut s = demo_session();
+    let work = new_contact("contacts:greg-work", "Greg H. (work)");
+    assert_eq!(full(&mut s, &[], std::slice::from_ref(&work)).added, 1);
+
+    let gid = RecordId("contacts:greg".into());
+    let mut nodes = vec![
+        s.graph().node_of(&gid).unwrap().clone(),
+        s.graph().node_of(&work.id).unwrap().clone(),
+    ];
+    nodes.sort();
+    let merge = Card::Merge(MergeSuggestion {
+        nodes,
+        evidence: vec![],
+        phone_nodes: 0,
+        email_nodes: 0,
+        photo_nodes: 0,
+    });
+    s.decide(&merge, Action::SamePerson(MergeResolution::SoftLink), now())
+        .unwrap();
+    assert_eq!(s.graph().node_of(&gid), s.graph().node_of(&work.id));
+
+    let greg = card_named(&s, "Greg Hollis");
+    assert!(matches!(
+        s.decide(&greg, cut_confirmed(), now()).unwrap(),
+        DecideOutcome::Recorded { .. }
+    ));
+    finish_removals(&mut s, "contacts:greg");
+    finish_removals(&mut s, "contacts:greg-work");
+
+    let gone = full(&mut s, &["contacts:greg", "contacts:greg-work"], &[]);
+    assert_eq!(gone.verified_cuts, 2);
+    assert_eq!(gone.new_cards, 0);
+
+    let again = full(&mut s, &[], std::slice::from_ref(&work));
+    assert_eq!(again.new_cards, 1);
+    assert_eq!(reappeared_records(&s), vec![vec![work.id]]);
+}
+
+/// The demo's five phone contacts plus 25 more: 30 in the address book.
+fn thirty_contacts() -> scissors_core::Session<MemoryLogStore> {
+    let mut s = demo_session();
+    let more: Vec<Record> = (0..25)
+        .map(|i| new_contact(&format!("contacts:c{i:02}"), &format!("C {i}")))
+        .collect();
+    assert_eq!(full(&mut s, &[], &more).added, 25);
+    assert_eq!(phone_contacts(&s, &[]).len(), 30);
+    s
+}
+
+#[test]
+fn limited_read_never_reports_disappearances() {
+    let mut s = thirty_contacts();
+    let generation_probe = s.graph().clone();
+    let five: Vec<Record> = phone_contacts(&s, &[]).into_iter().take(5).collect();
+    let sum = s
+        .reconcile_source(&phone_source(), five, ReadScope::Limited, now())
+        .unwrap();
+    assert_eq!(
+        sum,
+        SourceSummary {
+            added: 0,
+            updated: 0,
+            verified_cuts: 0,
+            new_cards: 0
+        }
+    );
+    assert!(verification_cards(&s).is_empty());
+    assert_eq!(phone_contacts(&s, &[]).len(), 30);
+    assert_eq!(s.graph(), &generation_probe);
+}
+
+#[test]
+fn limited_read_still_adds_and_updates() {
+    let mut s = thirty_contacts();
+    let mut maya = s
+        .graph()
+        .record(&RecordId("contacts:maya".into()))
+        .cloned()
+        .unwrap();
+    maya.version = 2;
+    maya.display_name = Some("Maya Chen-Ito".into());
+    let sum = s
+        .reconcile_source(
+            &phone_source(),
+            vec![maya.clone(), new_contact("contacts:zoe", "Zoe Lin")],
+            ReadScope::Limited,
+            now(),
+        )
+        .unwrap();
+    assert_eq!(sum.added, 1);
+    assert_eq!(sum.updated, 1);
+    assert_eq!(sum.new_cards, 0);
+    assert_eq!(s.graph().record(&maya.id), Some(&maya));
+    assert_eq!(phone_contacts(&s, &[]).len(), 31);
+}
+
+#[test]
+fn full_read_matches_reconcile_plus_absorb() {
+    use scissors_core::integrity::reconcile;
+    let setup = || {
+        let mut s = demo_session();
+        let greg = card_named(&s, "Greg Hollis");
+        s.decide(&greg, cut_confirmed(), now()).unwrap();
+        let maya = card_named(&s, "Maya Chen");
+        s.decide(&maya, keep_confirmed(), now()).unwrap();
+        s
+    };
+    let fresh_of = |s: &scissors_core::Session<MemoryLogStore>| {
+        let mut f = phone_contacts(s, &["contacts:greg", "contacts:maya", "contacts:sam"]);
+        let mut rosa = f
+            .iter()
+            .find(|r| r.id.0 == "contacts:rosa")
+            .cloned()
+            .unwrap();
+        rosa.version = 2;
+        rosa.emails = vec!["rosa@example.com".into()];
+        f.retain(|r| r.id != rosa.id);
+        f.push(rosa);
+        f.push(new_contact("contacts:zoe", "Zoe Lin"));
+        f
+    };
+
+    // Old path: closures built by hand.
+    let mut old = setup();
+    let known: Vec<Record> = phone_contacts(&old, &[]);
+    let known_refs: Vec<&Record> = known.iter().collect();
+    let greg_at = old.log().decisions()[0].at;
+    let maya_at = old.log().decisions()[1].at;
+    let decided = |r: &RecordId| match r.0.as_str() {
+        "contacts:greg" => Some((cut_confirmed(), greg_at)),
+        "contacts:maya" => Some((keep_confirmed(), maya_at)),
+        _ => None,
+    };
+    let pending = |r: &RecordId| r.0 == "contacts:greg";
+    let rec = reconcile(
+        &phone_source(),
+        &known_refs,
+        &fresh_of(&old),
+        &decided,
+        &pending,
+        now(),
+    );
+    old.absorb(rec).unwrap();
+
+    // New path.
+    let mut new = setup();
+    let fresh = fresh_of(&new);
+    let sum = new
+        .reconcile_source(&phone_source(), fresh, ReadScope::Full, now())
+        .unwrap();
+    assert_eq!(
+        sum,
+        SourceSummary {
+            added: 1,
+            updated: 1,
+            verified_cuts: 1,
+            new_cards: 2
+        }
+    );
+    assert_eq!(new.graph(), old.graph());
+    assert_eq!(new.pool(now()), old.pool(now()));
+    assert_eq!(new.snapshot(), old.snapshot());
+}
+
+#[test]
+fn cut_again_on_a_reappeared_card_then_gone_is_verified() {
+    let mut s = demo_session();
+    let greg = card_named(&s, "Greg Hollis");
+    s.decide(&greg, cut_confirmed(), now()).unwrap();
+    finish_removals(&mut s, "contacts:greg");
+    let back = s
+        .graph()
+        .record(&RecordId("contacts:greg".into()))
+        .cloned()
+        .unwrap();
+    full(&mut s, &["contacts:greg"], &[]);
+    full(&mut s, &[], std::slice::from_ref(&back));
+
+    let card = verification_cards(&s).into_iter().next().unwrap();
+    s.decide(&card, cut_confirmed(), now()).unwrap();
+    finish_removals(&mut s, "contacts:greg");
+    let gone = full(&mut s, &["contacts:greg"], &[]);
+    assert_eq!(gone.verified_cuts, 1);
+    assert_eq!(gone.new_cards, 0);
+    assert!(s.graph().record(&back.id).is_none());
+}
+
+#[test]
+fn kept_on_a_reappeared_card_then_let_go_and_back_is_just_added() {
+    let mut s = demo_session();
+    let greg = card_named(&s, "Greg Hollis");
+    s.decide(&greg, cut_confirmed(), now()).unwrap();
+    finish_removals(&mut s, "contacts:greg");
+    let back = s
+        .graph()
+        .record(&RecordId("contacts:greg".into()))
+        .cloned()
+        .unwrap();
+    full(&mut s, &["contacts:greg"], &[]);
+    full(&mut s, &[], std::slice::from_ref(&back));
+    let reappeared = verification_cards(&s).into_iter().next().unwrap();
+    s.decide(&reappeared, keep_confirmed(), now()).unwrap();
+
+    // Gone again: kept, so it is a disappearance card; let go.
+    let gone = full(&mut s, &["contacts:greg"], &[]);
+    assert_eq!(gone.verified_cuts, 0);
+    assert_eq!(gone.new_cards, 1);
+    let disappeared = verification_cards(&s).into_iter().next().unwrap();
+    assert!(matches!(
+        disappeared,
+        Card::Verification {
+            kind: VerificationKind::Disappeared {
+                decided_keep_at: Some(_)
+            },
+            ..
+        }
+    ));
+    s.decide(&disappeared, Action::LetGo, now()).unwrap();
+    assert!(s.graph().record(&back.id).is_none());
+
+    // Back again a day later (a new card would not share the old card's
+    // key): the last decision was Keep, so nothing to verify.
+    let mut fresh = phone_contacts(&s, &[]);
+    fresh.push(back.clone());
+    let later = scissors_core::time::Timestamp(now().0 + DAY);
+    let again = s
+        .reconcile_source(&phone_source(), fresh, ReadScope::Full, later)
+        .unwrap();
+    assert_eq!(again.added, 1);
+    assert_eq!(again.new_cards, 0);
+}
+
+#[test]
+fn undone_cut_after_removal_is_not_reported_as_reappeared() {
+    let mut s = demo_session();
+    let greg = card_named(&s, "Greg Hollis");
+    s.decide(&greg, cut_confirmed(), now()).unwrap();
+    finish_removals(&mut s, "contacts:greg");
+    let back = s
+        .graph()
+        .record(&RecordId("contacts:greg".into()))
+        .cloned()
+        .unwrap();
+    full(&mut s, &["contacts:greg"], &[]);
+    assert!(s.graph().record(&back.id).is_none());
+    s.undo_last(now()).unwrap();
+
+    // The restore brought him back.
+    let sum = full(&mut s, &[], &[back]);
+    assert_eq!(sum.added, 1);
+    assert_eq!(sum.new_cards, 0);
+}
+
+#[test]
+fn renamed_account_is_the_same_source() {
+    let mut s = demo_session();
+    let mut renamed = phone_account();
+    renamed.display = "iCloud (renamed)".into();
+    let fresh = phone_contacts(&s, &[]);
+    let sum = s
+        .reconcile_source(&Source::Contacts(renamed), fresh, ReadScope::Full, now())
+        .unwrap();
+    assert_eq!(sum.new_cards, 0);
+    assert_eq!(sum.added, 0);
+}

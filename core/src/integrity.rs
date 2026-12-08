@@ -19,6 +19,35 @@ pub struct Reconciliation {
     pub os_joined: Vec<Vec<RecordId>>,
 }
 
+/// How much of a source a re-read saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadScope {
+    /// Every record the source holds: anything missing has disappeared.
+    Full,
+    /// Only some records (e.g. limited contacts access): nothing missing is
+    /// reported, but new and edited records are taken in.
+    Limited,
+}
+
+/// What a source re-read changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SourceSummary {
+    pub added: usize,
+    pub updated: usize,
+    pub verified_cuts: usize,
+    /// Verification cards that were not already waiting.
+    pub new_cards: usize,
+}
+
+/// True when the record belongs to `source`. Contacts accounts compare by
+/// their stable id, so a renamed account is still the same source.
+pub fn in_source(r: &Record, source: &Source) -> bool {
+    match (&r.source, source) {
+        (Source::Contacts(a), Source::Contacts(b)) => a.id == b.id,
+        (a, b) => a == b,
+    }
+}
+
 fn contact_fields_differ(a: &Record, b: &Record) -> bool {
     a.display_name != b.display_name
         || a.phones != b.phones

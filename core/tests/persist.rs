@@ -429,3 +429,64 @@ fn log_behind_snapshot_is_refused() {
         })
     ));
 }
+
+#[test]
+fn removed_records_decisions_survive_a_relaunch() {
+    use scissors_core::deck::cards::VerificationKind;
+    use scissors_core::integrity::ReadScope;
+    use scissors_core::model::{RecordId, Source};
+    let mut s = demo_session();
+    let greg = card_named(&s, "Greg Hollis");
+    s.decide(&greg, cut_confirmed(), now()).unwrap();
+    let gid = RecordId("contacts:greg".into());
+    let back = s.graph().record(&gid).cloned().unwrap();
+    let task = s
+        .queue()
+        .tasks()
+        .iter()
+        .find(|t| matches!(&t.kind, TaskKind::DeleteContact { record, .. } if *record == gid))
+        .map(|t| t.id.clone())
+        .unwrap();
+    s.queue().mark_done(&task).unwrap();
+    let src = Source::Contacts(phone_account());
+    let contacts = |s: &Session<MemoryLogStore>| -> Vec<_> {
+        s.graph()
+            .all_records()
+            .filter(|r| matches!(r.source, Source::Contacts(_)))
+            .cloned()
+            .collect()
+    };
+    let without = contacts(&s).into_iter().filter(|r| r.id != gid).collect();
+    s.reconcile_source(&src, without, ReadScope::Full, now())
+        .unwrap();
+    assert!(s.graph().record(&gid).is_none());
+
+    let mut r = relaunch(&s);
+    assert_eq!(r.snapshot(), s.snapshot());
+    let mut fresh = contacts(&r);
+    fresh.push(back);
+    assert_eq!(
+        r.reconcile_source(&src, fresh, ReadScope::Full, now())
+            .unwrap()
+            .new_cards,
+        1
+    );
+    assert!(r.pool(now()).cards.iter().any(|c| matches!(
+        c,
+        Card::Verification {
+            kind: VerificationKind::Reappeared,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn a_snapshot_without_removed_decisions_still_loads() {
+    let s = demo_session();
+    let mut json: serde_json::Value = serde_json::from_slice(&s.to_snapshot_bytes()).unwrap();
+    let removed = json.as_object_mut().unwrap().remove("removed_decisions");
+    assert!(removed.is_some(), "the field is written");
+    let bytes = serde_json::to_vec(&json).unwrap();
+    let r = restore_from(Some(&bytes), store_of(&s)).unwrap();
+    assert_eq!(r.snapshot(), s.snapshot());
+}

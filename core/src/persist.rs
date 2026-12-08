@@ -8,14 +8,15 @@ use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
-use crate::decisions::{DecisionId, DecisionLog, LogError, LogStore};
+use crate::decisions::{Action, DecisionId, DecisionLog, LogError, LogStore};
 use crate::deck::batch::CalibrationHistory;
 use crate::deck::cards::Card;
 use crate::graph::Graph;
 use crate::guards::GuardSession;
-use crate::model::DeviceId;
+use crate::model::{DeviceId, RecordId};
 use crate::session::{Session, UndoInfo};
 use crate::tasks::queue::Queue;
+use crate::time::Timestamp;
 
 /// Format version of [`SessionSnapshot`]. Fields added later carry
 /// `#[serde(default)]` and keep this version; a snapshot with a higher
@@ -36,6 +37,9 @@ pub struct SessionSnapshot {
     pub history: CalibrationHistory,
     pub generation: u64,
     pub batch_seed: u64,
+    /// Absent in snapshots written before it existed: none.
+    #[serde(default)]
+    pub removed_decisions: BTreeMap<RecordId, (Action, Timestamp)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -86,6 +90,7 @@ impl<S: LogStore> Session<S> {
             history: self.history.clone(),
             generation: self.generation,
             batch_seed: self.batch_seed,
+            removed_decisions: self.removed_decisions.clone(),
         }
     }
 
@@ -164,6 +169,7 @@ impl<S: LogStore> Session<S> {
         s.guards = snap.guards;
         s.history = snap.history;
         s.generation = snap.generation;
+        s.removed_decisions = snap.removed_decisions;
         let report = s.replay_from(snap.applied_log_entries);
         s.rng = ChaCha8Rng::seed_from_u64(snap.batch_seed ^ s.applied_log_entries() as u64);
         s.queue.recover_after_restart();
