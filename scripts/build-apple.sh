@@ -69,7 +69,7 @@ mkdir -p "$swift_out"
 cargo run -p scissors-ffi --bin uniffi-bindgen --release -- \
     generate \
     --library "$target/$host_triple/release/libscissors_ffi.dylib" \
-    --language swift --out-dir "$swift_out"
+    --language swift --no-format --out-dir "$swift_out"
 
 # Headers directory: the C header plus the modulemap under the name
 # xcodebuild and SwiftPM expect.

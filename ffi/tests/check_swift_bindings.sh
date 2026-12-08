@@ -24,7 +24,7 @@ out="$target/swift"
 rm -rf "$out"
 mkdir -p "$out"
 cargo run -q -p scissors-ffi --bin uniffi-bindgen -- \
-    generate --library "$target/debug/$lib" --language swift --out-dir "$out"
+    generate --library "$target/debug/$lib" --language swift --no-format --out-dir "$out"
 
 generated="$out/scissors_ffi.swift"
 for name in \

@@ -9,6 +9,8 @@ bridge crate `scissors-ffi`. The iOS app depends on it.
     cd apple/ScissorsCore && swift test
     xcodebuild test -scheme ScissorsCore -destination 'platform=iOS Simulator,name=iPhone 16'
 
+The Xcode scheme may be named `ScissorsCore-Package` instead of `ScissorsCore`; check with `xcodebuild -list` in `apple/ScissorsCore`.
+
 The script builds static libraries for `aarch64-apple-ios`, the simulator
 (`x86_64-apple-ios` + `aarch64-apple-ios-sim`, joined with `lipo`) and macOS
 (`x86_64-apple-darwin` + `aarch64-apple-darwin`, joined with `lipo`), and
@@ -17,9 +19,9 @@ regenerates `Sources/ScissorsCore/scissors_ffi.swift` from the host's library.
 
 ## Generated bindings
 
-`scissors_ffi.swift` is committed. It is platform-independent, so Linux CI
-regenerates it (`ffi/tests/check_swift_bindings.sh`, run by
-`ffi/tests/run_python.sh`) and fails if it differs from the committed copy.
+`scissors_ffi.swift` is committed. It is platform-independent, so the Linux test
+script (`ffi/tests/run_python.sh`) regenerates it (via
+`ffi/tests/check_swift_bindings.sh`) and fails if it differs from the committed copy.
 After changing the Rust API, regenerate it with `scripts/build-apple.sh` or
 copy `target/swift/scissors_ffi.swift` from that check.
 
@@ -36,7 +38,10 @@ Calls that can fail are `throws`. Callers handle two kinds of error:
 - `FfiError`: the expected failures (`.UnknownCard`, `.TooNew`, `.Store`, ...; UniFFI keeps the Rust variant names).
 - A Rust panic, which UniFFI surfaces as `UniffiInternalError.rustPanic`.
   That type is `fileprivate` in the generated file, so callers cannot name
-  it; use a general `catch` after the `FfiError` cases and treat it as a bug.
+  it; in plan 2a a panic is catchable only by a general `catch` after the
+  `FfiError` cases (treat it as a bug). The generated file is not
+  post-processed. Plan 2b will wrap calls in a Swift helper that maps any
+  non-`FfiError` error to an app-level "internal" error.
 
 `ScissorsSession.open` can fail with `FfiError.Store` when the snapshot
 store cannot be written: `open` writes the snapshot after replaying the log
