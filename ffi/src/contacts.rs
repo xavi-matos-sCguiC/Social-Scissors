@@ -145,6 +145,22 @@ pub(crate) fn to_record(account: &AccountRef, c: &ContactInput) -> Record {
     }
 }
 
+/// One entry per identifier, the last one wins; first-seen order is kept.
+fn dedupe(contacts: Vec<ContactInput>) -> Vec<ContactInput> {
+    let mut out: Vec<ContactInput> = Vec::with_capacity(contacts.len());
+    let mut at: std::collections::HashMap<String, usize> = Default::default();
+    for c in contacts {
+        match at.get(&c.identifier) {
+            Some(&i) => out[i] = c,
+            None => {
+                at.insert(c.identifier.clone(), out.len());
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
 /// One group per contact that has linked members: itself plus the members.
 fn joined_groups(contacts: &[ContactInput]) -> Vec<Vec<RecordId>> {
     contacts
@@ -164,7 +180,9 @@ fn joined_groups(contacts: &[ContactInput]) -> Vec<Vec<RecordId>> {
 impl ScissorsSession {
     /// Takes in a read of one contacts account. With `Limited` the rest of
     /// the account is assumed unchanged and nothing is reported as gone.
-    /// `now` is Unix seconds. Writes the snapshot before returning (R10).
+    /// `now` is Unix seconds. Linked identifiers not in this read resolve
+    /// against people already known; unknown ones are ignored. A repeated
+    /// identifier keeps its last entry. Writes the snapshot before returning (R10).
     pub fn reconcile_contacts(
         &self,
         account: AccountInput,
@@ -178,6 +196,7 @@ impl ScissorsSession {
             read_only: account.read_only,
             also_in: String::new(),
         };
+        let contacts = dedupe(contacts);
         let fresh: Vec<Record> = contacts.iter().map(|c| to_record(&account, c)).collect();
         let joined = joined_groups(&contacts);
         let mut state = self.lock()?;
@@ -262,6 +281,25 @@ mod tests {
     }
 
     /// The persisted version must not drift between builds.
+    #[test]
+    fn duplicate_identifiers_keep_the_last() {
+        let mut second = contact("A");
+        second.given_name = "Second".into();
+        let out = dedupe(vec![contact("A"), contact("B"), second]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].given_name, "Second");
+        let session = open(Arc::new(Snap(Mutex::new(0))));
+        let s = session
+            .reconcile_contacts(
+                acct_in(),
+                vec![contact("A"), contact("A")],
+                ReadScopeView::Full,
+                1,
+            )
+            .unwrap();
+        assert_eq!(s.added, 1);
+    }
+
     #[test]
     fn version_hash_is_pinned() {
         let r = to_record(&account(), &contact("x"));

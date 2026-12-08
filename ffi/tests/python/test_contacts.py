@@ -54,7 +54,7 @@ class ContactsTests(unittest.TestCase):
         )
         self.assertEqual(summary.new_cards, 1)
 
-    def test_linked_identifiers_merge_into_one_person(self):
+    def test_linked_identifiers_are_taken_in(self):
         # The deck is not exposed over FFI yet; the merge itself is asserted
         # by the Rust test of the same name. Here: both records are taken in.
         session = open_session()
