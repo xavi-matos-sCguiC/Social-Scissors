@@ -32,6 +32,9 @@ pub enum ClaimOutcome {
     /// The task's decision was undone and the re-check found nothing to
     /// reverse: the task is cancelled without running.
     Undone,
+    /// A delete or combine whose decision's backup is not done yet. Nothing
+    /// changed: claim it again once the backup is done.
+    WaitingForBackup,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -130,6 +133,25 @@ impl Queue {
         self.undone.contains(&t.decision) && !self.compensations.contains(&t.id)
     }
 
+    /// True for a delete or combine of contacts whose decision has a backup
+    /// that is not `Done`: it may not run yet (§4, backups). A backup that
+    /// failed or was cancelled keeps it from ever running. Restores queued by
+    /// an undo are never held back; they read from the backup.
+    fn waits_for_backup(&self, t: &Task) -> bool {
+        if !matches!(
+            t.kind,
+            TaskKind::DeleteContact { .. } | TaskKind::CombineContacts { .. }
+        ) || self.compensations.contains(&t.id)
+        {
+            return false;
+        }
+        self.tasks.iter().any(|b| {
+            b.decision == t.decision
+                && matches!(b.kind, TaskKind::Backup { .. })
+                && b.state != TaskState::Done
+        })
+    }
+
     /// Queues the restores that reverse `done` tasks of an undone decision,
     /// skipping any already queued. Returns the new tasks.
     fn queue_compensations(&mut self, decision: &DecisionId, done: &[TaskKind]) -> Vec<Task> {
@@ -217,7 +239,11 @@ impl Queue {
                 .collect()
         };
         ProcessingPlan {
-            background: ids(&|t| t.mode == TaskMode::Background && t.state == TaskState::Pending),
+            background: ids(&|t| {
+                t.mode == TaskMode::Background
+                    && t.state == TaskState::Pending
+                    && !self.waits_for_backup(t)
+            }),
             user_serial: ids(&|t| {
                 t.mode == TaskMode::NeedsUser
                     && matches!(t.state, TaskState::Pending | TaskState::Opened)
@@ -251,6 +277,7 @@ impl Queue {
             .position(|t| &t.id == id)
             .ok_or_else(|| QueueError::UnknownTask(id.clone()))?;
         let undone = self.is_undone(&self.tasks[idx]);
+        let waits = !undone && self.waits_for_backup(&self.tasks[idx]);
         let task = &mut self.tasks[idx];
         let prev = match task.state {
             TaskState::Pending | TaskState::Waiting(_) => 0,
@@ -258,6 +285,9 @@ impl Queue {
             TaskState::RecheckAfterUndo if undone => 0,
             _ => return Err(QueueError::NotClaimable(id.clone())),
         };
+        if waits {
+            return Ok(ClaimOutcome::WaitingForBackup);
+        }
         task.state = TaskState::Claimed {
             device: device.clone(),
         };
@@ -460,11 +490,14 @@ impl Queue {
 
     /// A re-read confirmed the record is gone: its unfinished removal tasks
     /// (the same kinds `NotFound` completes) become `Done`. Returns how many.
+    /// A backup of the same decision that has not run and no longer guards
+    /// any delete or combine is cancelled.
     /// For an undone decision the removal did happen, so it is reversed: the
     /// task becomes `Done` and its restore is queued.
     pub fn mark_verified(&mut self, r: &RecordId) -> usize {
         let mut n = 0;
         let mut reverse: Vec<(DecisionId, TaskKind)> = vec![];
+        let mut touched: BTreeSet<DecisionId> = BTreeSet::new();
         let undone: Vec<bool> = self.tasks.iter().map(|t| self.is_undone(t)).collect();
         for (t, undone) in self.tasks.iter_mut().zip(undone) {
             let removes = match &t.kind {
@@ -492,6 +525,33 @@ impl Queue {
                 if undone {
                     reverse.push((t.decision.clone(), t.kind.clone()));
                 }
+                touched.insert(t.decision.clone());
+            }
+        }
+        // A backup that has not run and no longer guards any delete or combine
+        // (the contacts are already gone) is not needed.
+        for d in touched {
+            let guards = self.tasks.iter().any(|t| {
+                t.decision == d
+                    && matches!(
+                        t.kind,
+                        TaskKind::DeleteContact { .. } | TaskKind::CombineContacts { .. }
+                    )
+                    && !self.compensations.contains(&t.id)
+                    && is_unfinished(&t.state)
+            });
+            if guards {
+                continue;
+            }
+            for t in self.tasks.iter_mut().filter(|t| {
+                t.decision == d
+                    && matches!(t.kind, TaskKind::Backup { .. })
+                    && matches!(
+                        t.state,
+                        TaskState::Pending | TaskState::RetryAt { .. } | TaskState::Waiting(_)
+                    )
+            }) {
+                t.state = TaskState::Cancelled;
             }
         }
         for (d, kind) in reverse {
@@ -980,6 +1040,232 @@ mod tests {
         assert!(q
             .claim_and_check(&id, &dev(), &Always(Precondition::Ok))
             .is_err());
+    }
+
+    fn backup(i: usize, records: &[&str]) -> Task {
+        mk(
+            i,
+            TaskKind::Backup {
+                records: records.iter().map(|r| rid(r)).collect(),
+            },
+            TaskMode::Background,
+        )
+    }
+    fn delete(i: usize, r: &str, combine_copy: bool) -> Task {
+        mk(
+            i,
+            TaskKind::DeleteContact {
+                record: rid(r),
+                combine_copy,
+            },
+            TaskMode::Background,
+        )
+    }
+    /// What a cut of a contact queues: its backup, then the delete.
+    fn backup_then_delete() -> Queue {
+        queue_of(vec![backup(0, &["r0"]), delete(1, "r0", false)])
+    }
+    fn combine_rosa() -> Queue {
+        queue_of(vec![
+            backup(0, &["r0", "r1"]),
+            mk(
+                1,
+                TaskKind::CombineContacts {
+                    into: AccountRef {
+                        id: "icloud".into(),
+                        display: "iCloud".into(),
+                        read_only: false,
+                        also_in: String::new(),
+                    },
+                    records: vec![rid("r0"), rid("r1")],
+                },
+                TaskMode::Background,
+            ),
+            delete(2, "r1", true),
+        ])
+    }
+
+    #[test]
+    fn delete_waits_for_its_backup() {
+        let mut q = backup_then_delete();
+        let ids = all_ids(&q);
+        let plan = q.start_processing(&dev());
+        assert_eq!(plan.background, vec![ids[0].clone()]);
+        let out = q
+            .claim_and_check(&ids[1], &dev(), &Always(Precondition::Ok))
+            .unwrap();
+        assert_eq!(out, ClaimOutcome::WaitingForBackup);
+        assert_eq!(state(&q, &ids[1]), TaskState::Pending);
+        // The backup running is not enough: it must be done.
+        claim(&mut q, &ids[0]);
+        assert!(!q.start_processing(&dev()).background.contains(&ids[1]));
+        assert_eq!(
+            q.claim_and_check(&ids[1], &dev(), &Always(Precondition::Ok))
+                .unwrap(),
+            ClaimOutcome::WaitingForBackup
+        );
+        q.on_success(&ids[0]).unwrap();
+        let plan = q.start_processing(&dev());
+        assert_eq!(plan.background, vec![ids[1].clone()]);
+        assert_eq!(
+            q.claim_and_check(&ids[1], &dev(), &Always(Precondition::Ok))
+                .unwrap(),
+            ClaimOutcome::Run
+        );
+    }
+    #[test]
+    fn combine_waits_for_its_backup() {
+        let mut q = combine_rosa();
+        let ids = all_ids(&q);
+        let plan = q.start_processing(&dev());
+        assert_eq!(plan.background, vec![ids[0].clone()]);
+        for id in &ids[1..] {
+            assert_eq!(
+                q.claim_and_check(id, &dev(), &Always(Precondition::Ok))
+                    .unwrap(),
+                ClaimOutcome::WaitingForBackup
+            );
+            assert_eq!(state(&q, id), TaskState::Pending);
+        }
+        succeed(&mut q, &ids[0]);
+        let plan = q.start_processing(&dev());
+        assert_eq!(plan.background, ids[1..].to_vec());
+    }
+    #[test]
+    fn failed_backup_never_lets_the_delete_run() {
+        type Fail<'a> = &'a dyn Fn(&mut Queue, &TaskId);
+        let fails: [Fail; 3] = [
+            &|q, id| {
+                claim(q, id);
+                q.on_error(id, TaskError::Forbidden(Network::Facebook), now(), 0.0)
+                    .unwrap();
+            },
+            &|q, id| {
+                claim(q, id);
+                q.on_error(id, TaskError::PermissionDenied, now(), 0.0)
+                    .unwrap();
+            },
+            &|q, id| {
+                q.claim_and_check(id, &dev(), &Always(Precondition::Changed))
+                    .unwrap();
+            },
+        ];
+        for fail in fails {
+            let mut q = backup_then_delete();
+            let ids = all_ids(&q);
+            q.start_processing(&dev());
+            fail(&mut q, &ids[0]);
+            assert_ne!(state(&q, &ids[0]), TaskState::Done);
+            let plan = q.start_processing(&dev());
+            assert!(!plan.background.contains(&ids[1]));
+            assert!(!plan.recheck.contains(&ids[1]));
+            assert_eq!(
+                q.claim_and_check(&ids[1], &dev(), &Always(Precondition::Ok))
+                    .unwrap(),
+                ClaimOutcome::WaitingForBackup
+            );
+            assert_eq!(state(&q, &ids[1]), TaskState::Pending);
+            assert!(!q.due_retries(Timestamp(i64::MAX)).contains(&ids[1]));
+        }
+    }
+    #[test]
+    fn undo_before_the_backup_ran_cancels_both() {
+        let mut q = backup_then_delete();
+        let ids = all_ids(&q);
+        let out = q.undo(&dana_decision(), &g_dana());
+        assert!(out.new_tasks.is_empty());
+        assert_eq!(state(&q, &ids[0]), TaskState::Cancelled);
+        assert_eq!(state(&q, &ids[1]), TaskState::Cancelled);
+        assert_eq!(q.pending_count(), 0);
+    }
+    #[test]
+    fn undo_after_the_delete_ran_restores_from_the_backup() {
+        let mut q = backup_then_delete();
+        let ids = all_ids(&q);
+        succeed(&mut q, &ids[0]);
+        succeed(&mut q, &ids[1]);
+        let out = q.undo(&dana_decision(), &g_dana());
+        assert_eq!(out.new_tasks.len(), 1);
+        let rid0 = out.new_tasks[0].id.clone();
+        assert!(matches!(
+            out.new_tasks[0].kind,
+            TaskKind::RestoreContact { .. }
+        ));
+        // The restore is the undo's own work: it is not held behind any backup.
+        assert!(q.start_processing(&dev()).background.contains(&rid0));
+        assert_eq!(
+            q.claim_and_check(&rid0, &dev(), &Always(Precondition::Ok))
+                .unwrap(),
+            ClaimOutcome::Run
+        );
+    }
+    #[test]
+    fn undo_while_delete_runs_after_backup_keeps_working() {
+        let mut q = backup_then_delete();
+        let ids = all_ids(&q);
+        succeed(&mut q, &ids[0]);
+        claim(&mut q, &ids[1]);
+        let out = q.undo(&dana_decision(), &g_dana());
+        assert_eq!(out.still_running, vec![ids[1].clone()]);
+        q.on_error(&ids[1], TaskError::UnknownOutcome, now(), 0.0)
+            .unwrap();
+        assert_eq!(state(&q, &ids[1]), TaskState::RecheckAfterUndo);
+        assert_eq!(q.start_processing(&dev()).recheck, vec![ids[1].clone()]);
+        assert_eq!(
+            q.claim_and_check(&ids[1], &dev(), &Always(Precondition::AlreadyGone))
+                .unwrap(),
+            ClaimOutcome::AlreadyDone
+        );
+        assert_eq!(restores(&q).len(), 1);
+    }
+    #[test]
+    fn gated_delete_survives_a_restart_still_gated() {
+        let mut q = backup_then_delete();
+        let ids = all_ids(&q);
+        claim(&mut q, &ids[0]);
+        q.recover_after_restart();
+        let bytes = serde_json::to_vec(&q).unwrap();
+        let mut q: Queue = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(q.start_processing(&dev()).background, vec![] as Vec<TaskId>);
+        assert_eq!(q.due_retries(Timestamp(i64::MAX)), vec![ids[0].clone()]);
+        assert_eq!(
+            q.claim_and_check(&ids[1], &dev(), &Always(Precondition::Ok))
+                .unwrap(),
+            ClaimOutcome::WaitingForBackup
+        );
+    }
+
+    #[test]
+    fn verified_removal_settles_a_backup_left_with_nothing_to_protect() {
+        let mut q = backup_then_delete();
+        let ids = all_ids(&q);
+        assert_eq!(q.mark_verified(&rid("r0")), 1);
+        assert_eq!(state(&q, &ids[1]), TaskState::Done);
+        // The contact is already gone: there is nothing left to back up for.
+        assert_eq!(state(&q, &ids[0]), TaskState::Cancelled);
+        assert_eq!(q.pending_count(), 0);
+    }
+    #[test]
+    fn verified_removal_keeps_the_backup_while_another_delete_needs_it() {
+        let mut q = queue_of(vec![
+            backup(0, &["r0", "r1"]),
+            delete(1, "r0", false),
+            delete(2, "r1", false),
+        ]);
+        let ids = all_ids(&q);
+        q.mark_verified(&rid("r0"));
+        assert_eq!(state(&q, &ids[0]), TaskState::Pending);
+        assert_eq!(
+            q.claim_and_check(&ids[2], &dev(), &Always(Precondition::Ok))
+                .unwrap(),
+            ClaimOutcome::WaitingForBackup
+        );
+        // A combine still to run keeps it too.
+        let mut q = combine_rosa();
+        let ids = all_ids(&q);
+        q.mark_verified(&rid("r1"));
+        assert_eq!(state(&q, &ids[2]), TaskState::Done);
+        assert_eq!(state(&q, &ids[0]), TaskState::Pending);
     }
 
     #[test]

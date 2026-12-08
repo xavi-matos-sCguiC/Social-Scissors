@@ -178,7 +178,7 @@ fn restore_recovers_running_tasks() {
     let greg = card_named(&s, "Greg Hollis");
     s.decide(&greg, cut(), now()).unwrap();
     let dev = DeviceId("iphone".into());
-    let plan = s.queue().start_processing(&dev);
+    let plan = plan_after_backups(&mut s, &dev);
     let id = plan.background[0].clone();
     assert!(matches!(
         s.queue().tasks().iter().find(|t| t.id == id).unwrap().kind,
@@ -340,7 +340,7 @@ fn undo_logged_but_not_snapshotted_is_replayed() {
     s.decide(&greg, cut(), now()).unwrap();
     // The removal ran before the undo, so the undo needs a restore.
     let dev = DeviceId("iphone".into());
-    let plan = s.queue().start_processing(&dev);
+    let plan = plan_after_backups(&mut s, &dev);
     let id = plan.background[0].clone();
     assert_eq!(
         s.queue()

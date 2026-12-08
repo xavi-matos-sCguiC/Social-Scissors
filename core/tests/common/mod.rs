@@ -229,3 +229,32 @@ pub fn answer(f: FrequencyAnswer) -> Action {
         at: now(),
     })
 }
+
+struct PreconditionOk;
+impl scissors_core::tasks::queue::PreconditionCheck for PreconditionOk {
+    fn check(&self, _: &scissors_core::tasks::Task) -> scissors_core::tasks::queue::Precondition {
+        scissors_core::tasks::queue::Precondition::Ok
+    }
+}
+
+/// Starts processing and runs every backup the plan offers to success, as the
+/// app does before any delete or combine may run; returns the plan after that.
+pub fn plan_after_backups(
+    s: &mut Session<MemoryLogStore>,
+    dev: &DeviceId,
+) -> scissors_core::tasks::queue::ProcessingPlan {
+    use scissors_core::tasks::TaskKind;
+    let plan = s.queue().start_processing(dev);
+    for id in &plan.background {
+        let is_backup = s
+            .queue()
+            .tasks()
+            .iter()
+            .any(|t| &t.id == id && matches!(t.kind, TaskKind::Backup { .. }));
+        if is_backup {
+            s.queue().claim_and_check(id, dev, &PreconditionOk).unwrap();
+            s.queue().on_success(id).unwrap();
+        }
+    }
+    s.queue().start_processing(dev)
+}

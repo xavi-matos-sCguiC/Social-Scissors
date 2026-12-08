@@ -106,6 +106,19 @@ fn cut(
     already_removed_on: Option<Network>,
     bot: bool,
 ) {
+    // The contacts this cut deletes are backed up first, in one task, so a
+    // Restore or Undo can bring them back (§4, "backups").
+    let deleted: Vec<RecordId> = records
+        .iter()
+        .filter(|r| {
+            matches!(g.record(r).map(|r| &r.source),
+                Some(Source::Contacts(a)) if !a.read_only)
+        })
+        .cloned()
+        .collect();
+    if !deleted.is_empty() {
+        out.push(TaskKind::Backup { records: deleted }, TaskMode::Background);
+    }
     for rid in records {
         let Some(rec) = g.record(rid) else { continue };
         match &rec.source {
@@ -197,12 +210,19 @@ fn combine(
     chosen: &[RecordId],
     keep_in: &crate::model::AccountRef,
 ) {
-    out.push(
-        TaskKind::Backup {
-            records: chosen.to_vec(),
-        },
-        TaskMode::Background,
-    );
+    // Every contact the combine reads or deletes is backed up first;
+    // network records have nothing to back up.
+    let backed_up: Vec<RecordId> = chosen
+        .iter()
+        .filter(|r| is_contact(g, r))
+        .cloned()
+        .collect();
+    if !backed_up.is_empty() {
+        out.push(
+            TaskKind::Backup { records: backed_up },
+            TaskMode::Background,
+        );
+    }
     out.push(
         TaskKind::CombineContacts {
             into: keep_in.clone(),
@@ -417,14 +437,15 @@ mod tests {
         assert_eq!(
             labels(&t, &g),
             vec![
-                "Delete from Contacts".to_string(),
+                "Back up 1 original".to_string(),
+                "Delete from Contacts".into(),
                 "Unfriend on Facebook".into(),
                 "Remove connection on LinkedIn".into(),
                 "Unfollow on Instagram".into()
             ]
         );
-        assert_eq!(t[0].mode, TaskMode::Background);
-        assert!(t[1..].iter().all(|x| x.mode == TaskMode::NeedsUser));
+        assert!(t[..2].iter().all(|x| x.mode == TaskMode::Background));
+        assert!(t[2..].iter().all(|x| x.mode == TaskMode::NeedsUser));
     }
     #[test]
     fn already_removed_becomes_verify() {
@@ -583,6 +604,113 @@ mod tests {
         let c = node_card("dana");
         assert!(tasks_for(&dec(&c, Action::Later), &c, &g, now()).is_empty());
         assert!(tasks_for(&dec(&c, Action::Check), &c, &g, now()).is_empty());
+    }
+    #[test]
+    fn cut_contact_queues_backup_then_delete() {
+        let g = g_dana();
+        let t = tasks_for(&cut_dec(), &node_card("dana"), &g, now());
+        assert_eq!(
+            t[0].kind,
+            TaskKind::Backup {
+                records: vec![RecordId("c1".into())]
+            }
+        );
+        assert_eq!(t[0].mode, TaskMode::Background);
+        assert_eq!(
+            t[1].kind,
+            TaskKind::DeleteContact {
+                record: RecordId("c1".into()),
+                combine_copy: false
+            }
+        );
+        assert!(t.iter().all(|x| x.decision == cut_dec().id));
+        let backups = t
+            .iter()
+            .filter(|x| matches!(x.kind, TaskKind::Backup { .. }))
+            .count();
+        assert_eq!(backups, 1);
+    }
+    #[test]
+    fn cut_node_with_two_contact_records_backs_up_both_once() {
+        let g = one_node(vec![
+            contact("c1", acct("a", "iCloud", false)),
+            net("fb", Network::Facebook),
+            contact("c2", acct("b", "Google", false)),
+        ]);
+        let t = tasks_for(&cut_dec(), &node_card(""), &g, now());
+        let backups: Vec<&Task> = t
+            .iter()
+            .filter(|x| matches!(x.kind, TaskKind::Backup { .. }))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            backups[0].kind,
+            TaskKind::Backup {
+                records: vec![RecordId("c1".into()), RecordId("c2".into())]
+            }
+        );
+        assert!(matches!(t[0].kind, TaskKind::Backup { .. }));
+        let deletes = t
+            .iter()
+            .filter(|x| matches!(x.kind, TaskKind::DeleteContact { .. }))
+            .count();
+        assert_eq!(deletes, 2);
+    }
+    #[test]
+    fn read_only_and_network_records_get_no_backup() {
+        for g in [
+            g_read_only(),
+            g_bot(),
+            one_node(vec![
+                net("w", Network::WhatsApp),
+                net("t", Network::Telegram),
+            ]),
+        ] {
+            let t = tasks_for(&cut_dec(), &node_card(""), &g, now());
+            assert!(!t.iter().any(|x| matches!(x.kind, TaskKind::Backup { .. })));
+        }
+        // A read-only contact beside a writable one: only the writable one is backed up.
+        let g = one_node(vec![
+            contact("ro1", acct("ro", "Work", true)),
+            contact("c1", acct("a", "iCloud", false)),
+        ]);
+        let t = tasks_for(&cut_dec(), &node_card(""), &g, now());
+        assert_eq!(
+            t[0].kind,
+            TaskKind::Backup {
+                records: vec![RecordId("c1".into())]
+            }
+        );
+    }
+    #[test]
+    fn combine_backup_covers_only_its_contact_records() {
+        let g = one_node(vec![
+            contact("r1", acct("icloud", "iCloud", false)),
+            net("fb", Network::Facebook),
+            contact("r2", acct("google", "Google (personal)", false)),
+        ]);
+        let card = Card::Node {
+            node: g.node_of(&RecordId("r1".into())).unwrap().clone(),
+            kind: CardKind::Stale,
+        };
+        let d = dec(
+            &card,
+            Action::SamePerson(MergeResolution::Combine {
+                chosen: vec![
+                    RecordId("r1".into()),
+                    RecordId("fb".into()),
+                    RecordId("r2".into()),
+                ],
+                keep_in: acct("icloud", "iCloud", false),
+            }),
+        );
+        let t = tasks_for(&d, &card, &g, now());
+        assert_eq!(
+            t[0].kind,
+            TaskKind::Backup {
+                records: vec![RecordId("r1".into()), RecordId("r2".into())]
+            }
+        );
     }
     #[test]
     fn task_ids_are_deterministic_and_32_hex() {

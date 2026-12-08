@@ -15,6 +15,7 @@ fn account_of(g: &Graph, r: &RecordId) -> String {
 
 pub fn task_label(t: &Task, g: &Graph) -> String {
     match &t.kind {
+        TaskKind::Backup { records } if records.len() == 1 => "Back up 1 original".to_string(),
         TaskKind::Backup { records } => format!("Back up {} originals", records.len()),
         TaskKind::DeleteContact {
             record,

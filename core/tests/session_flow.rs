@@ -252,7 +252,14 @@ fn absorb_marks_verified_cuts_done_and_removes_them() {
     .unwrap();
     assert!(s.graph().record(&gid).is_none());
     assert_eq!(s.queue().pending_count(), 0);
-    assert!(s.queue().tasks().iter().all(|t| t.state == TaskState::Done));
+    // The delete is done; its backup never ran and is no longer needed.
+    for t in s.queue().tasks() {
+        let want = match t.kind {
+            TaskKind::Backup { .. } => TaskState::Cancelled,
+            _ => TaskState::Done,
+        };
+        assert_eq!(t.state, want, "{:?}", t.kind);
+    }
 }
 
 #[test]
@@ -476,7 +483,7 @@ fn cut_greg_undo_while_running() -> (
     let greg = card_named(&s, "Greg Hollis");
     s.decide(&greg, cut(), now()).unwrap();
     let dev = DeviceId("iphone".into());
-    let plan = s.queue().start_processing(&dev);
+    let plan = plan_after_backups(&mut s, &dev);
     assert_eq!(plan.background.len(), 1);
     let id = plan.background[0].clone();
     assert_eq!(
@@ -1054,7 +1061,8 @@ fn people_with_pending_cut_tasks_are_not_suggested_for_a_merge() {
     };
     s.absorb(cards_only(vec![back.clone()])).unwrap();
     s.decide(&back, cut_confirmed(), now()).unwrap();
-    assert_eq!(s.queue().pending_count(), 1);
+    // The backup and the delete.
+    assert_eq!(s.queue().pending_count(), 2);
     s.absorb(greg_on_instagram()).unwrap();
     assert_eq!(merges_with(&s, &gnode), 0);
 }
