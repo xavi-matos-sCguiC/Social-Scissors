@@ -15,7 +15,7 @@ mod errors;
 mod stores;
 mod views;
 
-pub use contacts::{AccountInput, ContactInput, ReadScopeView, SourceSummaryView};
+pub use contacts::{contact_version, AccountInput, ContactInput, ReadScopeView, SourceSummaryView};
 pub use errors::{FfiError, StoreFailure};
 use stores::CallbackLog;
 pub use stores::{LogStoreCallback, SnapshotStoreCallback};
@@ -24,7 +24,8 @@ pub use views::{
     GuardAnimation, GuardView, LabelsView, PersonView,
 };
 pub use views::{
-    ClaimView, PreconditionView, ProcessingPlanView, TaskErrorInput, TaskKindView, TaskView,
+    ClaimView, PreconditionView, ProcessingPlanView, RecordVersionView, TaskErrorInput,
+    TaskKindView, TaskView,
 };
 
 uniffi::setup_scaffolding!();

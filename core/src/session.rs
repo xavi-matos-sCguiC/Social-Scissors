@@ -405,6 +405,13 @@ impl<S: LogStore> Session<S> {
         now: Timestamp,
         joined: Vec<Vec<RecordId>>,
     ) -> Result<SourceSummary, SessionError> {
+        // A delete or combine of a record that changed since its decision
+        // must not run (§11.1): the next claim stops it.
+        {
+            let seen: BTreeMap<&RecordId, u64> = fresh.iter().map(|r| (&r.id, r.version)).collect();
+            self.queue
+                .mark_changed(&|r: &RecordId| seen.get(r).copied());
+        }
         let known: Vec<&Record> = self
             .graph
             .all_records()

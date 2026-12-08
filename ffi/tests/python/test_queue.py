@@ -10,9 +10,9 @@ from scissors_ffi import (
     TaskKindView,
 )
 
-from test_deck import NOW, cut, seeded, titled, answer
+from test_deck import ACCOUNT, NOW, contact, cut, seeded, titled, answer
 from test_session import MemoryLog, MemorySnapshots, open_session
-from scissors_ffi import FrequencyView
+from scissors_ffi import FrequencyView, ReadScopeView, contact_version
 
 
 def cut_first(session, log=None):
@@ -181,7 +181,34 @@ class QueueTests(unittest.TestCase):
             session.claim(delete.id, PreconditionView.CHANGED),
             ClaimView.STOPPED_FOR_VERIFICATION,
         )
-        self.assertEqual(state_of(session, delete.id), "cancelled")
+        stopped = next(t for t in session.tasks() if t.id == delete.id)
+        self.assertEqual(stopped.state, "stopped_for_verification")
+        self.assertEqual(stopped.detail, "changed_since_decision")
+
+    def test_delete_carries_the_version_contact_version_computes(self):
+        session = seeded(1)
+        cut_first(session)
+        delete = next(t for t in session.tasks() if t.kind.is_delete_contact())
+        self.assertEqual(delete.kind.version, contact_version(contact(0)))
+        edited = contact(0)
+        edited.phones = ["+15550009999"]
+        self.assertNotEqual(delete.kind.version, contact_version(edited))
+
+    def test_edit_after_the_cut_stops_the_delete_even_if_the_app_says_ok(self):
+        session = seeded(1)
+        cut_first(session)
+        edited = contact(0)
+        edited.phones = ["+15550009999"]
+        summary = session.reconcile_contacts(
+            ACCOUNT, [edited], ReadScopeView.FULL, NOW
+        )
+        self.assertEqual(summary.updated, 1)
+        delete = next(t for t in session.tasks() if t.kind.is_delete_contact())
+        self.assertEqual(
+            session.claim(delete.id, PreconditionView.OK),
+            ClaimView.STOPPED_FOR_VERIFICATION,
+        )
+        self.assertEqual(state_of(session, delete.id), "stopped_for_verification")
 
     def test_failure_retries_and_due_retries(self):
         session = seeded(1)

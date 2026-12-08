@@ -20,6 +20,7 @@ pub fn task_label(t: &Task, g: &Graph) -> String {
         TaskKind::DeleteContact {
             record,
             combine_copy: true,
+            ..
         } => format!("Delete copy from {}", account_of(g, record)),
         TaskKind::DeleteContact { .. } => "Delete from Contacts".to_string(),
         TaskKind::RestoreContact { .. } => "Restore to Contacts from backup".to_string(),

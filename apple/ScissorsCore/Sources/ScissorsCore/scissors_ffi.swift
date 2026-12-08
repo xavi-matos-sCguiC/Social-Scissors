@@ -2345,6 +2345,63 @@ public func FfiConverterTypeProcessingPlanView_lift(_ buf: RustBuffer) throws ->
 
 
 /**
+ * A record and its version when a decision was made.
+ */
+public struct RecordVersionView: Equatable, Hashable {
+    public var recordId: String
+    public var version: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(recordId: String, version: UInt64) {
+        self.recordId = recordId
+        self.version = version
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension RecordVersionView: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRecordVersionView: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RecordVersionView {
+        return
+            try RecordVersionView(
+                recordId: FfiConverterString.read(from: &buf), 
+                version: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RecordVersionView, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.recordId, into: &buf)
+        FfiConverterUInt64.write(value.version, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecordVersionView_lift(_ buf: RustBuffer) throws -> RecordVersionView {
+    return try FfiConverterTypeRecordVersionView.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeRecordVersionView_lower(_ value: RecordVersionView) -> RustBuffer {
+    return FfiConverterTypeRecordVersionView.lower(value)
+}
+
+
+/**
  * What `open` did with the log entries written after the last snapshot.
  */
 public struct ReplayReportView: Equatable, Hashable {
@@ -2572,11 +2629,15 @@ public struct TaskView: Equatable, Hashable {
     /**
      * Stable lowercase name: "pending", "claimed", "running", "done",
      * "waiting", "retry_at", "couldnt_finish", "cancelled", "opened",
-     * "skipped", "sent_unconfirmed", "recheck_after_undo".
+     * "skipped", "sent_unconfirmed", "recheck_after_undo",
+     * "stopped_for_verification" (the record changed since the decision;
+     * it never runs).
      */
     public var state: String
     /**
-     * Why a task couldn't finish; `None` in every other state.
+     * Why a task couldn't finish (plain wording); in state
+     * "stopped_for_verification" the stable key "changed_since_decision".
+     * `None` in every other state.
      */
     public var detail: String?
     /**
@@ -2600,10 +2661,14 @@ public struct TaskView: Equatable, Hashable {
         /**
          * Stable lowercase name: "pending", "claimed", "running", "done",
          * "waiting", "retry_at", "couldnt_finish", "cancelled", "opened",
-         * "skipped", "sent_unconfirmed", "recheck_after_undo".
+         * "skipped", "sent_unconfirmed", "recheck_after_undo",
+         * "stopped_for_verification" (the record changed since the decision;
+         * it never runs).
          */state: String, 
         /**
-         * Why a task couldn't finish; `None` in every other state.
+         * Why a task couldn't finish (plain wording); in state
+         * "stopped_for_verification" the stable key "changed_since_decision".
+         * `None` in every other state.
          */detail: String?, 
         /**
          * What the task waits for, as a stable lowercase key. In state
@@ -3948,11 +4013,21 @@ public enum TaskKindView: Equatable, Hashable {
     
     case backup(recordIds: [String]
     )
-    case deleteContact(recordId: String, combineCopy: Bool
+    /**
+     * `version` is the contact's version when the decision was made: right
+     * before deleting, re-read the contact and compare `contact_version`
+     * of it; a different value means it changed since the decision, so
+     * claim with `PreconditionView::Changed` (§11.1).
+     */
+    case deleteContact(recordId: String, combineCopy: Bool, version: UInt64
     )
     case restoreContact(recordId: String
     )
-    case combineContacts(intoAccount: String, recordIds: [String]
+    /**
+     * `versions`: each contact's version when the decision was made (see
+     * `DeleteContact`).
+     */
+    case combineContacts(intoAccount: String, recordIds: [String], versions: [RecordVersionView]
     )
     case platformLink(recordIds: [String]
     )
@@ -3996,13 +4071,13 @@ public struct FfiConverterTypeTaskKindView: FfiConverterRustBuffer {
         case 1: return .backup(recordIds: try FfiConverterSequenceString.read(from: &buf)
         )
         
-        case 2: return .deleteContact(recordId: try FfiConverterString.read(from: &buf), combineCopy: try FfiConverterBool.read(from: &buf)
+        case 2: return .deleteContact(recordId: try FfiConverterString.read(from: &buf), combineCopy: try FfiConverterBool.read(from: &buf), version: try FfiConverterUInt64.read(from: &buf)
         )
         
         case 3: return .restoreContact(recordId: try FfiConverterString.read(from: &buf)
         )
         
-        case 4: return .combineContacts(intoAccount: try FfiConverterString.read(from: &buf), recordIds: try FfiConverterSequenceString.read(from: &buf)
+        case 4: return .combineContacts(intoAccount: try FfiConverterString.read(from: &buf), recordIds: try FfiConverterSequenceString.read(from: &buf), versions: try FfiConverterSequenceTypeRecordVersionView.read(from: &buf)
         )
         
         case 5: return .platformLink(recordIds: try FfiConverterSequenceString.read(from: &buf)
@@ -4039,10 +4114,11 @@ public struct FfiConverterTypeTaskKindView: FfiConverterRustBuffer {
             FfiConverterSequenceString.write(recordIds, into: &buf)
             
         
-        case let .deleteContact(recordId,combineCopy):
+        case let .deleteContact(recordId,combineCopy,version):
             writeInt(&buf, Int32(2))
             FfiConverterString.write(recordId, into: &buf)
             FfiConverterBool.write(combineCopy, into: &buf)
+            FfiConverterUInt64.write(version, into: &buf)
             
         
         case let .restoreContact(recordId):
@@ -4050,10 +4126,11 @@ public struct FfiConverterTypeTaskKindView: FfiConverterRustBuffer {
             FfiConverterString.write(recordId, into: &buf)
             
         
-        case let .combineContacts(intoAccount,recordIds):
+        case let .combineContacts(intoAccount,recordIds,versions):
             writeInt(&buf, Int32(4))
             FfiConverterString.write(intoAccount, into: &buf)
             FfiConverterSequenceString.write(recordIds, into: &buf)
+            FfiConverterSequenceTypeRecordVersionView.write(versions, into: &buf)
             
         
         case let .platformLink(recordIds):
@@ -4339,6 +4416,31 @@ fileprivate struct FfiConverterSequenceTypePersonView: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeRecordVersionView: FfiConverterRustBuffer {
+    typealias SwiftType = [RecordVersionView]
+
+    public static func write(_ value: [RecordVersionView], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeRecordVersionView.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [RecordVersionView] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [RecordVersionView]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeRecordVersionView.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeTaskView: FfiConverterRustBuffer {
     typealias SwiftType = [TaskView]
 
@@ -4385,6 +4487,21 @@ fileprivate struct FfiConverterSequenceTypeChannelView: FfiConverterRustBuffer {
         return seq
     }
 }
+/**
+ * The version the core gives this contact: the same value a reconcile
+ * stores and a delete or combine task carries (`TaskKindView`'s
+ * `version`/`versions`). Right before a delete or combine, the app
+ * re-reads the contact and compares this with the task's version: a
+ * different value means it changed since the decision (§11.1).
+ */
+public func contactVersion(contact: ContactInput) -> UInt64  {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_scissors_ffi_fn_func_contact_version(
+        FfiConverterTypeContactInput_lower(contact),uniffiCallStatus
+    )
+})
+}
 
 private enum InitializationResult {
     case ok
@@ -4400,6 +4517,9 @@ private let initializationResult: InitializationResult = {
     let scaffolding_contract_version = ffi_scissors_ffi_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
+    }
+    if (uniffi_scissors_ffi_checksum_func_contact_version() != 56336) {
+        return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scissors_ffi_checksum_method_scissorssession_replay_report() != 54755) {
         return InitializationResult.apiChecksumMismatch

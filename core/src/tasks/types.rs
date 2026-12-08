@@ -36,6 +36,12 @@ pub enum TaskKind {
     DeleteContact {
         record: RecordId,
         combine_copy: bool,
+        /// The record's version when the decision was made. The app
+        /// compares it with the contact's current version (the FFI's
+        /// `contact_version`) right before deleting (§11.1); a re-read that
+        /// finds another version stops the task.
+        #[serde(default)]
+        version: u64,
     },
     RestoreContact {
         record: RecordId,
@@ -43,6 +49,10 @@ pub enum TaskKind {
     CombineContacts {
         into: AccountRef,
         records: Vec<RecordId>,
+        /// Each record's version when the decision was made (see
+        /// `DeleteContact::version`).
+        #[serde(default)]
+        versions: Vec<(RecordId, u64)>,
     },
     PlatformLink {
         records: Vec<RecordId>,
@@ -123,6 +133,9 @@ pub enum TaskState {
     /// the next claim re-reads the record and either queues the restore or
     /// cancels. It never runs again.
     RecheckAfterUndo,
+    /// The record changed since the decision (§11.1): the task stopped
+    /// without running and never runs. The re-ask card is plan 2b (R19).
+    StoppedForVerification,
 }
 
 impl TaskState {
@@ -135,6 +148,7 @@ impl TaskState {
                 | TaskState::Skipped
                 | TaskState::SentUnconfirmed
                 | TaskState::CouldntFinish { .. }
+                | TaskState::StoppedForVerification
         )
     }
 }

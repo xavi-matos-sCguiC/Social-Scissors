@@ -2174,3 +2174,66 @@ fn cuts_carried_out_are_not_a_suspect_drop() {
     assert_eq!(sum.verified_cuts, 30);
     assert_eq!(graph_contacts(&s), 10);
 }
+
+// ---- Final review item 3: "changed since the decision" (§11.1) ----
+
+#[test]
+fn a_contact_edited_after_its_cut_stops_the_delete() {
+    use scissors_core::tasks::queue::{ClaimOutcome, Precondition, PreconditionCheck};
+    struct AppSaysOk;
+    impl PreconditionCheck for AppSaysOk {
+        fn check(&self, _: &scissors_core::tasks::Task) -> Precondition {
+            Precondition::Ok
+        }
+    }
+    let mut s = demo_session();
+    let gid = RecordId("contacts:greg".into());
+    let v = s.graph().record(&gid).unwrap().version;
+    decide_final(&mut s, "Greg Hollis", cut_confirmed());
+    let (task, carried) = s
+        .queue()
+        .tasks()
+        .iter()
+        .find_map(|t| match &t.kind {
+            TaskKind::DeleteContact {
+                record, version, ..
+            } if *record == gid => Some((t.id.clone(), *version)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(carried, v);
+
+    // Greg's number is edited outside the app before the delete runs.
+    let mut fresh = contacts_of(&s);
+    for r in &mut fresh {
+        if r.id == gid {
+            r.phones = vec!["+1 555 0199".into()];
+            r.version = v + 1;
+        }
+    }
+    let sum = s
+        .reconcile_source(
+            &Source::Contacts(phone_account()),
+            fresh,
+            ReadScope::Full,
+            now(),
+        )
+        .unwrap();
+    assert_eq!(sum.updated, 1);
+    let device = s.device().clone();
+    assert_eq!(
+        s.queue()
+            .claim_and_check(&task, &device, &AppSaysOk)
+            .unwrap(),
+        ClaimOutcome::StoppedForVerification
+    );
+    let state = s
+        .queue()
+        .tasks()
+        .iter()
+        .find(|t| t.id == task)
+        .unwrap()
+        .state
+        .clone();
+    assert_eq!(state, TaskState::StoppedForVerification);
+}

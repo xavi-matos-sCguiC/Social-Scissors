@@ -137,6 +137,16 @@ fn version_hash(name: &Option<String>, c: &ContactInput) -> u64 {
     u64::from_be_bytes(d[..8].try_into().expect("sha256 is 32 bytes"))
 }
 
+/// The version the core gives this contact: the same value a reconcile
+/// stores and a delete or combine task carries (`TaskKindView`'s
+/// `version`/`versions`). Right before a delete or combine, the app
+/// re-reads the contact and compares this with the task's version: a
+/// different value means it changed since the decision (§11.1).
+#[uniffi::export]
+pub fn contact_version(contact: ContactInput) -> u64 {
+    version_hash(&display_name(&contact), &contact)
+}
+
 pub(crate) fn to_record(account: &AccountRef, c: &ContactInput) -> Record {
     let name = display_name(c);
     Record {

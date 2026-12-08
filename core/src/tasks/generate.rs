@@ -133,6 +133,7 @@ fn cut(
                 TaskKind::DeleteContact {
                     record: rid.clone(),
                     combine_copy: false,
+                    version: rec.version,
                 },
                 TaskMode::Background,
             ),
@@ -227,6 +228,10 @@ fn combine(
         TaskKind::CombineContacts {
             into: keep_in.clone(),
             records: chosen.to_vec(),
+            versions: chosen
+                .iter()
+                .filter_map(|r| g.record(r).map(|rec| (r.clone(), rec.version)))
+                .collect(),
         },
         TaskMode::Background,
     );
@@ -244,6 +249,7 @@ fn combine(
                 TaskKind::DeleteContact {
                     record: r.clone(),
                     combine_copy: true,
+                    version: g.record(r).map_or(0, |rec| rec.version),
                 },
                 TaskMode::Background,
             );
@@ -545,6 +551,42 @@ mod tests {
         );
     }
     #[test]
+    fn combine_and_its_copy_deletes_carry_the_decision_time_versions() {
+        let mut g = g_rosa();
+        for (r, v) in [("r1", 11), ("r2", 22)] {
+            let mut rec = g.record(&RecordId(r.into())).unwrap().clone();
+            rec.version = v;
+            g.insert_record(rec);
+        }
+        let card = merge_card_rosa();
+        let d = dec(
+            &card,
+            Action::SamePerson(MergeResolution::Combine {
+                chosen: vec![RecordId("r1".into()), RecordId("r2".into())],
+                keep_in: acct("icloud", "iCloud", false),
+            }),
+        );
+        let t = tasks_for(&d, &card, &g, now());
+        let versions = t.iter().find_map(|x| match &x.kind {
+            TaskKind::CombineContacts { versions, .. } => Some(versions.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            versions,
+            Some(vec![
+                (RecordId("r1".into()), 11),
+                (RecordId("r2".into()), 22)
+            ])
+        );
+        let copy = t.iter().find_map(|x| match &x.kind {
+            TaskKind::DeleteContact {
+                record, version, ..
+            } => Some((record.clone(), *version)),
+            _ => None,
+        });
+        assert_eq!(copy, Some((RecordId("r2".into()), 22)));
+    }
+    #[test]
     fn plain_soft_link_label() {
         let g = g_rosa();
         let card = merge_card_rosa();
@@ -620,7 +662,9 @@ mod tests {
             t[1].kind,
             TaskKind::DeleteContact {
                 record: RecordId("c1".into()),
-                combine_copy: false
+                combine_copy: false,
+                // The version the decision was made against (§11.1).
+                version: g.record(&RecordId("c1".into())).unwrap().version,
             }
         );
         assert!(t.iter().all(|x| x.decision == cut_dec().id));

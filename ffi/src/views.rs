@@ -534,16 +534,24 @@ pub enum TaskKindView {
     Backup {
         record_ids: Vec<String>,
     },
+    /// `version` is the contact's version when the decision was made: right
+    /// before deleting, re-read the contact and compare `contact_version`
+    /// of it; a different value means it changed since the decision, so
+    /// claim with `PreconditionView::Changed` (§11.1).
     DeleteContact {
         record_id: String,
         combine_copy: bool,
+        version: u64,
     },
     RestoreContact {
         record_id: String,
     },
+    /// `versions`: each contact's version when the decision was made (see
+    /// `DeleteContact`).
     CombineContacts {
         into_account: String,
         record_ids: Vec<String>,
+        versions: Vec<RecordVersionView>,
     },
     PlatformLink {
         record_ids: Vec<String>,
@@ -575,6 +583,13 @@ pub enum TaskKindView {
     },
 }
 
+/// A record and its version when a decision was made.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RecordVersionView {
+    pub record_id: String,
+    pub version: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TaskView {
     pub id: String,
@@ -584,9 +599,13 @@ pub struct TaskView {
     pub needs_user: bool,
     /// Stable lowercase name: "pending", "claimed", "running", "done",
     /// "waiting", "retry_at", "couldnt_finish", "cancelled", "opened",
-    /// "skipped", "sent_unconfirmed", "recheck_after_undo".
+    /// "skipped", "sent_unconfirmed", "recheck_after_undo",
+    /// "stopped_for_verification" (the record changed since the decision;
+    /// it never runs).
     pub state: String,
-    /// Why a task couldn't finish; `None` in every other state.
+    /// Why a task couldn't finish (plain wording); in state
+    /// "stopped_for_verification" the stable key "changed_since_decision".
+    /// `None` in every other state.
     pub detail: Option<String>,
     /// What the task waits for, as a stable lowercase key. In state
     /// "waiting": "connection", "sync", "permission", "sign_in", "device" or
@@ -714,6 +733,7 @@ pub(crate) fn state_name(s: &TaskState) -> &'static str {
         TaskState::Skipped => "skipped",
         TaskState::SentUnconfirmed => "sent_unconfirmed",
         TaskState::RecheckAfterUndo => "recheck_after_undo",
+        TaskState::StoppedForVerification => "stopped_for_verification",
     }
 }
 
@@ -761,16 +781,29 @@ pub(crate) fn task_kind_view(t: &Task, g: &Graph) -> TaskKindView {
         TaskKind::DeleteContact {
             record,
             combine_copy,
+            version,
         } => TaskKindView::DeleteContact {
             record_id: record.0.clone(),
             combine_copy: *combine_copy,
+            version: *version,
         },
         TaskKind::RestoreContact { record } => TaskKindView::RestoreContact {
             record_id: record.0.clone(),
         },
-        TaskKind::CombineContacts { into, records } => TaskKindView::CombineContacts {
+        TaskKind::CombineContacts {
+            into,
+            records,
+            versions,
+        } => TaskKindView::CombineContacts {
             into_account: into.id.clone(),
             record_ids: ids_of(records),
+            versions: versions
+                .iter()
+                .map(|(r, v)| RecordVersionView {
+                    record_id: r.0.clone(),
+                    version: *v,
+                })
+                .collect(),
         },
         TaskKind::PlatformLink { records } => TaskKindView::PlatformLink {
             record_ids: ids_of(records),
@@ -813,6 +846,10 @@ pub(crate) fn task_kind_view(t: &Task, g: &Graph) -> TaskKindView {
     }
 }
 
+/// `TaskView::detail` of a task stopped because its record changed since
+/// the decision. The app switches on it: never rename it.
+pub(crate) const CHANGED_SINCE_DECISION: &str = "changed_since_decision";
+
 /// `hold` is the queue's `Queue::hold` for the task.
 pub(crate) fn task_view(t: &Task, g: &Graph, hold: Option<Hold>) -> TaskView {
     TaskView {
@@ -823,6 +860,7 @@ pub(crate) fn task_view(t: &Task, g: &Graph, hold: Option<Hold>) -> TaskView {
         state: state_name(&t.state).into(),
         detail: match &t.state {
             TaskState::CouldntFinish { reason } => Some(reason.clone()),
+            TaskState::StoppedForVerification => Some(CHANGED_SINCE_DECISION.into()),
             _ => None,
         },
         wait_reason: match &t.state {
@@ -1452,10 +1490,15 @@ mod tests {
             (TaskState::Skipped, "skipped"),
             (TaskState::SentUnconfirmed, "sent_unconfirmed"),
             (TaskState::RecheckAfterUndo, "recheck_after_undo"),
+            (
+                TaskState::StoppedForVerification,
+                "stopped_for_verification",
+            ),
         ];
         for (state, name) in table {
             assert_eq!(state_name(&state), name);
         }
+        assert_eq!(CHANGED_SINCE_DECISION, "changed_since_decision");
     }
 
     #[test]

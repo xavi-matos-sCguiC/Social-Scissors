@@ -98,6 +98,11 @@ pub struct Queue {
     /// means a copy was made.
     #[serde(default)]
     succeeded: BTreeSet<TaskId>,
+    /// Deletes and combines whose records a re-read found at another
+    /// version than the decision saw (`mark_changed`): the next claim stops
+    /// them whatever the app's check says (§11.1).
+    #[serde(default)]
+    changed: BTreeSet<TaskId>,
 }
 
 fn is_unfinished(s: &TaskState) -> bool {
@@ -380,7 +385,10 @@ impl Queue {
             .position(|t| &t.id == id)
             .ok_or_else(|| QueueError::UnknownTask(id.clone()))?;
         let undone = self.is_undone(&self.tasks[idx]);
-        let held = !undone && self.hold(&self.tasks[idx]).is_some();
+        // A change the core saw wins over the app's check, and over a hold:
+        // the task will never run, so it stops now.
+        let changed = !undone && self.changed.contains(id);
+        let held = !undone && !changed && self.hold(&self.tasks[idx]).is_some();
         let task = &mut self.tasks[idx];
         let prev = match task.state {
             TaskState::Pending | TaskState::Waiting(_) => 0,
@@ -394,7 +402,10 @@ impl Queue {
         task.state = TaskState::Claimed {
             device: device.clone(),
         };
-        let check = pc.check(task);
+        let check = match pc.check(task) {
+            Precondition::Ok if changed => Precondition::Changed,
+            c => c,
+        };
         if undone {
             if check == Precondition::AlreadyGone {
                 task.state = TaskState::Done;
@@ -417,7 +428,10 @@ impl Queue {
                 ClaimOutcome::Run,
             ),
             Precondition::AlreadyGone => (TaskState::Done, ClaimOutcome::AlreadyDone),
-            Precondition::Changed => (TaskState::Cancelled, ClaimOutcome::StoppedForVerification),
+            Precondition::Changed => (
+                TaskState::StoppedForVerification,
+                ClaimOutcome::StoppedForVerification,
+            ),
             Precondition::Ok => (
                 TaskState::Running {
                     attempt: prev.saturating_add(1),
@@ -502,7 +516,9 @@ impl Queue {
                 _ if undone => TaskState::RecheckAfterUndo,
                 _ => TaskState::Pending,
             },
-            TaskError::ChangedSinceDecision => TaskState::Cancelled,
+            // An undone decision needs no verification: it just ends.
+            TaskError::ChangedSinceDecision if undone => TaskState::Cancelled,
+            TaskError::ChangedSinceDecision => TaskState::StoppedForVerification,
             TaskError::PermissionDenied => TaskState::Waiting(WaitReason::Permission),
         };
         if undone {
@@ -676,6 +692,41 @@ impl Queue {
         n
     }
 
+    /// A re-read saw records at their `current` version (`None`: not in
+    /// this read). Every unsettled delete or combine (not an undo's
+    /// restore, not of an undone decision) whose record is now at another
+    /// version than its decision saw is marked: its next claim stops it
+    /// (`StoppedForVerification`) even if the app's check says `Ok`.
+    /// Returns how many tasks were newly marked.
+    pub fn mark_changed(&mut self, current: &dyn Fn(&RecordId) -> Option<u64>) -> usize {
+        let differs = |r: &RecordId, v: u64| current(r).is_some_and(|now| now != v);
+        let mut newly = vec![];
+        for t in &self.tasks {
+            if t.state.is_settled()
+                || self.compensations.contains(&t.id)
+                || self.is_undone(t)
+                || self.changed.contains(&t.id)
+            {
+                continue;
+            }
+            let hit = match &t.kind {
+                TaskKind::DeleteContact {
+                    record, version, ..
+                } => differs(record, *version),
+                TaskKind::CombineContacts { versions, .. } => {
+                    versions.iter().any(|(r, v)| differs(r, *v))
+                }
+                _ => false,
+            };
+            if hit {
+                newly.push(t.id.clone());
+            }
+        }
+        let n = newly.len();
+        self.changed.extend(newly);
+        n
+    }
+
     /// True while a restore of the record, queued by an undo, is unsettled.
     pub fn is_restoring(&self, r: &RecordId) -> bool {
         self.tasks.iter().any(|t| {
@@ -781,6 +832,7 @@ mod tests {
                     TaskKind::DeleteContact {
                         record: rid("r0"),
                         combine_copy: false,
+                        version: 1,
                     },
                     TaskMode::Background,
                 ),
@@ -798,6 +850,7 @@ mod tests {
                 TaskKind::DeleteContact {
                     record: rid("r0"),
                     combine_copy: false,
+                    version: 1,
                 },
                 TaskMode::Background,
             )]),
@@ -816,6 +869,7 @@ mod tests {
                         also_in: String::new(),
                     },
                     records: vec![rid("r0")],
+                    versions: vec![(rid("r0"), 1)],
                 },
                 TaskMode::Background,
             )]),
@@ -941,7 +995,61 @@ mod tests {
                 .unwrap(),
             ClaimOutcome::StoppedForVerification
         );
-        assert_eq!(state(&q, &id), TaskState::Cancelled);
+        assert_eq!(state(&q, &id), TaskState::StoppedForVerification);
+    }
+    #[test]
+    fn changed_since_decision_error_stops_for_verification() {
+        let mut q = one_delete();
+        let id = first(&q);
+        claim(&mut q, &id);
+        q.on_error(&id, TaskError::ChangedSinceDecision, now(), 0.0)
+            .unwrap();
+        assert_eq!(state(&q, &id), TaskState::StoppedForVerification);
+        assert!(state(&q, &id).is_settled());
+    }
+    /// A re-read showed the record at another version than the decision
+    /// saw: the core stops the task even if the app's check says Ok.
+    #[test]
+    fn a_task_the_core_knows_changed_stops_even_if_the_app_says_ok() {
+        let mut q = one_delete();
+        let id = first(&q);
+        assert_eq!(
+            q.mark_changed(&|r: &RecordId| (r.0 == "r0").then_some(2)),
+            1
+        );
+        assert_eq!(
+            q.claim_and_check(&id, &dev(), &Always(Precondition::Ok))
+                .unwrap(),
+            ClaimOutcome::StoppedForVerification
+        );
+        assert_eq!(state(&q, &id), TaskState::StoppedForVerification);
+    }
+    #[test]
+    fn the_same_version_is_not_a_change() {
+        let mut q = one_delete();
+        let id = first(&q);
+        assert_eq!(q.mark_changed(&|_: &RecordId| Some(1)), 0);
+        assert_eq!(
+            q.claim_and_check(&id, &dev(), &Always(Precondition::Ok))
+                .unwrap(),
+            ClaimOutcome::Run
+        );
+    }
+    #[test]
+    fn a_changed_combine_stops_even_while_held_for_its_backup() {
+        let mut q = combine_rosa();
+        let ids = all_ids(&q);
+        assert_eq!(
+            q.mark_changed(&|r: &RecordId| (r.0 == "r1").then_some(5)),
+            2
+        );
+        for id in &ids[1..] {
+            assert_eq!(
+                q.claim_and_check(id, &dev(), &Always(Precondition::Ok))
+                    .unwrap(),
+                ClaimOutcome::StoppedForVerification
+            );
+        }
     }
     #[test]
     fn double_claim_rejected() {
@@ -1198,6 +1306,7 @@ mod tests {
             TaskKind::DeleteContact {
                 record: rid(r),
                 combine_copy,
+                version: 1,
             },
             TaskMode::Background,
         )
@@ -1219,6 +1328,7 @@ mod tests {
                         also_in: String::new(),
                     },
                     records: vec![rid("r0"), rid("r1")],
+                    versions: vec![(rid("r0"), 1), (rid("r1"), 1)],
                 },
                 TaskMode::Background,
             ),
