@@ -20,9 +20,18 @@ pub enum LogError {
     DuplicateId(DecisionId),
 }
 
+/// The app's append-only log storage.
 pub trait LogStore {
+    /// Appends one entry and returns only once it is durable (fsynced). The
+    /// entry must be atomic: after a crash it is either whole or absent.
     fn append_durable(&mut self, bytes: &[u8]) -> Result<(), StoreError>;
+    /// Every entry, oldest first.
     fn read_all(&self) -> Result<Vec<Vec<u8>>, StoreError>;
+    /// Removes the last entry, durably. Called only by [`DecisionLog::open`]
+    /// when that entry is torn (an append cut short by a crash), so that the
+    /// store and the log count the same entries and the next append is not
+    /// stored after the torn bytes.
+    fn discard_last(&mut self) -> Result<(), StoreError>;
 }
 
 #[derive(Debug, Default, Clone)]
@@ -43,6 +52,14 @@ impl LogStore for MemoryLogStore {
     fn read_all(&self) -> Result<Vec<Vec<u8>>, StoreError> {
         Ok(self.entries.clone())
     }
+    fn discard_last(&mut self) -> Result<(), StoreError> {
+        if self.fail_next {
+            self.fail_next = false;
+            return Err(StoreError::Write("simulated write failure".into()));
+        }
+        self.entries.pop();
+        Ok(())
+    }
 }
 
 /// Version of the on-disk entry envelope: `{"v":1,"d":<Decision>}`.
@@ -57,21 +74,25 @@ pub enum LogEntry {
     Unknown { index: usize, raw: Vec<u8> },
 }
 
-#[derive(serde::Deserialize)]
-struct RawEnvelope {
-    v: u32,
-    d: serde_json::Value,
-}
-
-fn decode(index: usize, bytes: &[u8]) -> Result<LogEntry, LogError> {
-    let env: RawEnvelope =
-        serde_json::from_slice(bytes).map_err(|_| LogError::Corrupt { index })?;
-    if env.v == LOG_FORMAT {
-        if let Ok(d) = serde_json::from_value::<Decision>(env.d) {
-            return Ok(LogEntry::Known(d));
+/// Decodes one stored entry. The format version `v` is read first and on
+/// its own, so a newer envelope of any shape is kept as unknown (§11.3);
+/// only bytes that are not a JSON object with a numeric `v` are corrupt
+/// (`None`).
+fn decode(index: usize, bytes: &[u8]) -> Option<LogEntry> {
+    let env: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let v = env.as_object()?.get("v")?;
+    if !v.is_number() {
+        return None;
+    }
+    if v.as_u64() == Some(u64::from(LOG_FORMAT)) {
+        if let Some(d) = env
+            .get("d")
+            .and_then(|d| serde_json::from_value::<Decision>(d.clone()).ok())
+        {
+            return Some(LogEntry::Known(d));
         }
     }
-    Ok(LogEntry::Unknown {
+    Some(LogEntry::Unknown {
         index,
         raw: bytes.to_vec(),
     })
@@ -81,13 +102,30 @@ pub struct DecisionLog<S: LogStore> {
     store: S,
     entries: Vec<LogEntry>,
     ids: BTreeSet<DecisionId>,
+    torn_tail: bool,
 }
 
 impl<S: LogStore> DecisionLog<S> {
-    pub fn open(store: S) -> Result<Self, LogError> {
-        let mut entries = Vec::new();
-        for (index, bytes) in store.read_all()?.iter().enumerate() {
-            entries.push(decode(index, bytes)?);
+    /// Reads every entry. An undecodable entry is [`LogError::Corrupt`],
+    /// except the last one: that is an append a crash cut short. It was
+    /// never acknowledged (§11.1), so it counts as never recorded: it is
+    /// discarded from the store (`LogStore::discard_last`) and reported by
+    /// [`DecisionLog::torn_tail`]. Afterwards the store holds exactly the
+    /// entries this log counts.
+    pub fn open(mut store: S) -> Result<Self, LogError> {
+        let raw = store.read_all()?;
+        let last = raw.len().checked_sub(1);
+        let mut entries = Vec::with_capacity(raw.len());
+        let mut torn_tail = false;
+        for (index, bytes) in raw.iter().enumerate() {
+            match decode(index, bytes) {
+                Some(e) => entries.push(e),
+                None if Some(index) == last => torn_tail = true,
+                None => return Err(LogError::Corrupt { index }),
+            }
+        }
+        if torn_tail {
+            store.discard_last()?;
         }
         let ids = entries
             .iter()
@@ -100,7 +138,13 @@ impl<S: LogStore> DecisionLog<S> {
             store,
             entries,
             ids,
+            torn_tail,
         })
+    }
+
+    /// True when `open` found a torn last entry and discarded it.
+    pub fn torn_tail(&self) -> bool {
+        self.torn_tail
     }
 
     /// Durably stores the decision first; memory changes only after success.
@@ -226,7 +270,7 @@ mod tests {
     #[test]
     fn corrupt_entry_is_reported_not_skipped() {
         let s = MemoryLogStore {
-            entries: vec![b"{not json".to_vec()],
+            entries: vec![b"{not json".to_vec(), enc(&dec("d1", keep()))],
             fail_next: false,
         };
         assert!(matches!(
@@ -331,13 +375,119 @@ mod tests {
     #[test]
     fn bytes_that_are_not_json_are_still_corrupt() {
         let s = MemoryLogStore {
-            entries: vec![enc(&dec("d1", keep())), b"\xff\x00".to_vec()],
+            entries: vec![
+                enc(&dec("d1", keep())),
+                b"\xff\x00".to_vec(),
+                enc(&dec("d2", keep())),
+            ],
             fail_next: false,
         };
         assert!(matches!(
             DecisionLog::open(s),
             Err(LogError::Corrupt { index: 1 })
         ));
+    }
+
+    fn torn(d: &Decision) -> Vec<u8> {
+        let whole = enc(d);
+        whole[..whole.len() / 2].to_vec()
+    }
+
+    /// A crash mid-append leaves a partial last entry. It was never
+    /// acknowledged, so it is dropped from the store and reported, and the
+    /// log stays usable.
+    #[test]
+    fn a_torn_last_entry_is_discarded_and_reported() {
+        let s = MemoryLogStore {
+            entries: vec![enc(&dec("d1", keep())), torn(&dec("d2", cut()))],
+            fail_next: false,
+        };
+        let mut log = DecisionLog::open(s).unwrap();
+        assert!(log.torn_tail());
+        assert_eq!(log.len(), 1);
+        assert_eq!(log.decisions().len(), 1);
+        log.append(dec("d3", cut())).unwrap();
+        let store = log.into_store();
+        // The store holds exactly the entries the log counts.
+        assert_eq!(store.entries.len(), 2);
+        let again = DecisionLog::open(store).unwrap();
+        assert!(!again.torn_tail());
+        assert_eq!(again.decisions().len(), 2);
+    }
+
+    #[test]
+    fn a_torn_only_entry_leaves_an_empty_log() {
+        for tail in [torn(&dec("d1", keep())), br#"{"d":{}}"#.to_vec(), vec![]] {
+            let s = MemoryLogStore {
+                entries: vec![tail],
+                fail_next: false,
+            };
+            let log = DecisionLog::open(s).unwrap();
+            assert!(log.torn_tail());
+            assert!(log.is_empty());
+            assert!(log.into_store().entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_torn_tail_that_cannot_be_discarded_fails_the_open() {
+        let s = MemoryLogStore {
+            entries: vec![torn(&dec("d1", keep()))],
+            fail_next: true,
+        };
+        assert!(matches!(DecisionLog::open(s), Err(LogError::Store(_))));
+    }
+
+    #[test]
+    fn a_readable_last_entry_is_not_torn() {
+        let s = MemoryLogStore {
+            entries: vec![br#"{"v":7}"#.to_vec()],
+            fail_next: false,
+        };
+        let log = DecisionLog::open(s).unwrap();
+        assert!(!log.torn_tail());
+        assert_eq!(log.unknown_count(), 1);
+    }
+
+    #[test]
+    fn newer_format_without_a_payload_is_unknown() {
+        let raw = br#"{"v":2}"#.to_vec();
+        let s = MemoryLogStore {
+            entries: vec![raw.clone(), enc(&dec("d1", keep()))],
+            fail_next: false,
+        };
+        let log = DecisionLog::open(s).unwrap();
+        assert_eq!(log.unknown_count(), 1);
+        assert!(matches!(&log.entries()[0], LogEntry::Unknown { raw: r, .. } if *r == raw));
+    }
+
+    #[test]
+    fn current_format_with_a_payload_this_build_cannot_read_is_unknown() {
+        // `d` misses required fields: a newer writer, not corruption.
+        let raw = br#"{"v":1,"d":{"id":"x"}}"#.to_vec();
+        let other = br#"{"v":3,"d":[1,2],"extra":true}"#.to_vec();
+        let s = MemoryLogStore {
+            entries: vec![raw, other, enc(&dec("d1", keep()))],
+            fail_next: false,
+        };
+        let log = DecisionLog::open(s).unwrap();
+        assert_eq!(log.unknown_count(), 2);
+        assert_eq!(log.decisions().len(), 1);
+    }
+
+    #[test]
+    fn an_entry_without_a_numeric_version_is_corrupt() {
+        for bad in [&br#"{"d":{}}"#[..], br#"{"v":"1","d":{}}"#, b"[1,2]"] {
+            let s = MemoryLogStore {
+                entries: vec![bad.to_vec(), enc(&dec("d1", keep()))],
+                fail_next: false,
+            };
+            assert!(
+                matches!(DecisionLog::open(s), Err(LogError::Corrupt { index: 0 })),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 
     #[test]

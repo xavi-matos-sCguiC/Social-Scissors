@@ -315,6 +315,10 @@ mod tests {
         fn read_all(&self) -> Result<Vec<Vec<u8>>, StoreFailure> {
             Ok(self.0.lock().unwrap().clone())
         }
+        fn discard_last(&self) -> Result<(), StoreFailure> {
+            self.0.lock().unwrap().pop();
+            Ok(())
+        }
     }
     struct Snap(Mutex<u32>);
     impl SnapshotStoreCallback for Snap {

@@ -37,6 +37,10 @@ class MemoryLog(LogStoreCallback):
         with self.lock:
             return list(self.entries)
 
+    def discard_last(self):
+        with self.lock:
+            self.entries.pop()
+
 
 class MemorySnapshots(SnapshotStoreCallback):
     def __init__(self, data=None):
@@ -77,6 +81,21 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(session.replay_report().skipped, 1)
         self.assertEqual(snapshots.writes, 1)
         self.assertEqual(json.loads(snapshots.data)["applied_log_entries"], 1)
+
+    def test_torn_last_entry_is_discarded_and_reported(self):
+        log, snapshots = MemoryLog(), MemorySnapshots()
+        open_session(log, snapshots)
+        log.entries.append(b'{"v":1,"d":{"id":"ab')  # an append cut short
+        session = open_session(log, snapshots)
+        self.assertTrue(session.replay_report().torn_tail)
+        self.assertEqual(log.entries, [])
+        self.assertEqual(json.loads(snapshots.data)["applied_log_entries"], 0)
+        self.assertFalse(open_session(log, snapshots).replay_report().torn_tail)
+
+    def test_corrupt_entry_before_the_last_is_still_corrupt(self):
+        log = MemoryLog([b"\xff", b'{"v":99,"d":{}}'])
+        with self.assertRaises(FfiError.Corrupt):
+            open_session(log, MemorySnapshots())
 
     def test_short_entropy_is_rejected(self):
         with self.assertRaises(FfiError.BadEntropy):

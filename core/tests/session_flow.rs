@@ -1128,6 +1128,9 @@ impl scissors_core::decisions::LogStore for FailOnAppend {
     fn read_all(&self) -> Result<Vec<Vec<u8>>, scissors_core::decisions::StoreError> {
         self.inner.read_all()
     }
+    fn discard_last(&mut self) -> Result<(), scissors_core::decisions::StoreError> {
+        self.inner.discard_last()
+    }
 }
 
 #[test]

@@ -45,6 +45,10 @@ pub struct SessionConfig {
 pub struct ReplayReportView {
     pub applied: u64,
     pub skipped: u64,
+    /// The log's last entry was torn (a crash cut its append short) and was
+    /// discarded through `LogStoreCallback::discard_last`. That decision was
+    /// never acknowledged, so it is not in the session.
+    pub torn_tail: bool,
 }
 
 struct State {
@@ -127,6 +131,7 @@ impl ScissorsSession {
             report: ReplayReportView {
                 applied: report.applied as u64,
                 skipped: report.skipped as u64,
+                torn_tail: report.torn_tail,
             },
         }))
     }
@@ -176,6 +181,9 @@ mod tests {
         fn read_all(&self) -> Result<Vec<Vec<u8>>, StoreFailure> {
             Ok(Vec::new())
         }
+        fn discard_last(&self) -> Result<(), StoreFailure> {
+            Ok(())
+        }
     }
 
     struct NoSnapshots;
@@ -220,6 +228,9 @@ mod tests {
         }
         fn read_all(&self) -> Result<Vec<Vec<u8>>, StoreFailure> {
             Ok(self.0.clone())
+        }
+        fn discard_last(&self) -> Result<(), StoreFailure> {
+            Ok(())
         }
     }
 

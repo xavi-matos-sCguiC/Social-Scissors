@@ -638,7 +638,12 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 public protocol LogStoreCallback: AnyObject, Sendable {
     
     /**
-     * Appends one entry and returns only once it is durable (§11.1).
+     * Appends one entry and returns only once it is durable (§11.1): the
+     * entry is written and fsynced before this returns. Each entry must be
+     * atomic: after a crash or power loss it is either whole or absent
+     * (for example a length-prefixed, checksummed frame whose partial
+     * remains `read_all` leaves out). Entries are returned by `read_all`
+     * exactly as given, one per call.
      */
     func appendDurable(bytes: Data) throws 
     
@@ -646,6 +651,15 @@ public protocol LogStoreCallback: AnyObject, Sendable {
      * Every entry, oldest first.
      */
     func readAll() throws  -> [Data]
+    
+    /**
+     * Removes the last entry durably. The session calls this only while
+     * opening, when the last entry is torn (unreadable: an append a crash
+     * cut short, never acknowledged). Afterwards the store must hold
+     * exactly the entries before it, so the next `append_durable` is not
+     * stored after the torn bytes.
+     */
+    func discardLast() throws 
     
 }
 /**
@@ -708,7 +722,12 @@ open class LogStoreCallbackImpl: LogStoreCallback, @unchecked Sendable {
 
     
     /**
-     * Appends one entry and returns only once it is durable (§11.1).
+     * Appends one entry and returns only once it is durable (§11.1): the
+     * entry is written and fsynced before this returns. Each entry must be
+     * atomic: after a crash or power loss it is either whole or absent
+     * (for example a length-prefixed, checksummed frame whose partial
+     * remains `read_all` leaves out). Entries are returned by `read_all`
+     * exactly as given, one per call.
      */
 open func appendDurable(bytes: Data)throws   {try rustCallWithError(FfiConverterTypeStoreFailure_lift) {
         uniffiCallStatus in
@@ -729,6 +748,21 @@ open func readAll()throws  -> [Data]  {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * Removes the last entry durably. The session calls this only while
+     * opening, when the last entry is torn (unreadable: an append a crash
+     * cut short, never acknowledged). Afterwards the store must hold
+     * exactly the entries before it, so the next `append_durable` is not
+     * stored after the torn bytes.
+     */
+open func discardLast()throws   {try rustCallWithError(FfiConverterTypeStoreFailure_lift) {
+        uniffiCallStatus in
+    uniffi_scissors_ffi_fn_method_logstorecallback_discard_last(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
 }
     
 
@@ -803,6 +837,30 @@ fileprivate struct UniffiCallbackInterfaceLogStoreCallback {
 
             
             let writeReturn = { uniffiOutReturn.pointee = FfiConverterSequenceData.lower($0) }
+            uniffiTraitInterfaceCallWithError(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn,
+                lowerError: FfiConverterTypeStoreFailure_lower
+            )
+        },
+        discardLast: { (
+            uniffiHandle: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeLogStoreCallback.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try uniffiObj.discardLast(
+                )
+            }
+
+            
+            let writeReturn = { () }
             uniffiTraitInterfaceCallWithError(
                 callStatus: uniffiCallStatus,
                 makeCall: makeCall,
@@ -2292,12 +2350,24 @@ public func FfiConverterTypeProcessingPlanView_lift(_ buf: RustBuffer) throws ->
 public struct ReplayReportView: Equatable, Hashable {
     public var applied: UInt64
     public var skipped: UInt64
+    /**
+     * The log's last entry was torn (a crash cut its append short) and was
+     * discarded through `LogStoreCallback::discard_last`. That decision was
+     * never acknowledged, so it is not in the session.
+     */
+    public var tornTail: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(applied: UInt64, skipped: UInt64) {
+    public init(applied: UInt64, skipped: UInt64, 
+        /**
+         * The log's last entry was torn (a crash cut its append short) and was
+         * discarded through `LogStoreCallback::discard_last`. That decision was
+         * never acknowledged, so it is not in the session.
+         */tornTail: Bool) {
         self.applied = applied
         self.skipped = skipped
+        self.tornTail = tornTail
     }
 
     
@@ -2317,13 +2387,15 @@ public struct FfiConverterTypeReplayReportView: FfiConverterRustBuffer {
         return
             try ReplayReportView(
                 applied: FfiConverterUInt64.read(from: &buf), 
-                skipped: FfiConverterUInt64.read(from: &buf)
+                skipped: FfiConverterUInt64.read(from: &buf), 
+                tornTail: FfiConverterBool.read(from: &buf)
         )
     }
 
     public static func write(_ value: ReplayReportView, into buf: inout [UInt8]) {
         FfiConverterUInt64.write(value.applied, into: &buf)
         FfiConverterUInt64.write(value.skipped, into: &buf)
+        FfiConverterBool.write(value.tornTail, into: &buf)
     }
 }
 
@@ -4323,10 +4395,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scissors_ffi_checksum_method_scissorssession_undo_last() != 11214) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scissors_ffi_checksum_method_logstorecallback_append_durable() != 20013) {
+    if (uniffi_scissors_ffi_checksum_method_logstorecallback_append_durable() != 48742) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scissors_ffi_checksum_method_logstorecallback_read_all() != 53632) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scissors_ffi_checksum_method_logstorecallback_discard_last() != 15929) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scissors_ffi_checksum_method_snapshotstorecallback_read() != 34126) {

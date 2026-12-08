@@ -63,6 +63,10 @@ pub enum RestoreError {
 pub struct ReplayReport {
     pub applied: usize,
     pub skipped: usize,
+    /// The log's last entry was torn (an append cut short by a crash) and
+    /// was discarded: that decision was never acknowledged, so it is not in
+    /// the session.
+    pub torn_tail: bool,
 }
 
 /// Just the version, read before the rest so a newer layout is refused
@@ -133,7 +137,8 @@ impl<S: LogStore> Session<S> {
                 default_country,
             );
             // With no snapshot every logged entry is past it.
-            let report = s.replay_from(0);
+            let mut report = s.replay_from(0);
+            report.torn_tail = s.log.torn_tail();
             s.queue.recover_after_restart();
             return Ok((s, report));
         };
@@ -170,7 +175,8 @@ impl<S: LogStore> Session<S> {
         s.history = snap.history;
         s.generation = snap.generation;
         s.removed_decisions = snap.removed_decisions;
-        let report = s.replay_from(snap.applied_log_entries);
+        let mut report = s.replay_from(snap.applied_log_entries);
+        report.torn_tail = s.log.torn_tail();
         s.rng = ChaCha8Rng::seed_from_u64(snap.batch_seed ^ s.applied_log_entries() as u64);
         s.queue.recover_after_restart();
         Ok((s, report))

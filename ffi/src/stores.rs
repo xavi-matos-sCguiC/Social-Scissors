@@ -13,10 +13,21 @@ use crate::errors::StoreFailure;
 /// implementation must not call back into `ScissorsSession`: that deadlocks.
 #[uniffi::export(with_foreign)]
 pub trait LogStoreCallback: Send + Sync {
-    /// Appends one entry and returns only once it is durable (§11.1).
+    /// Appends one entry and returns only once it is durable (§11.1): the
+    /// entry is written and fsynced before this returns. Each entry must be
+    /// atomic: after a crash or power loss it is either whole or absent
+    /// (for example a length-prefixed, checksummed frame whose partial
+    /// remains `read_all` leaves out). Entries are returned by `read_all`
+    /// exactly as given, one per call.
     fn append_durable(&self, bytes: Vec<u8>) -> Result<(), StoreFailure>;
     /// Every entry, oldest first.
     fn read_all(&self) -> Result<Vec<Vec<u8>>, StoreFailure>;
+    /// Removes the last entry durably. The session calls this only while
+    /// opening, when the last entry is torn (unreadable: an append a crash
+    /// cut short, never acknowledged). Afterwards the store must hold
+    /// exactly the entries before it, so the next `append_durable` is not
+    /// stored after the torn bytes.
+    fn discard_last(&self) -> Result<(), StoreFailure>;
 }
 
 /// The single session snapshot, kept by the app.
@@ -46,5 +57,11 @@ impl LogStore for CallbackLog {
         self.0
             .read_all()
             .map_err(|e| StoreError::Read(e.to_string()))
+    }
+
+    fn discard_last(&mut self) -> Result<(), StoreError> {
+        self.0
+            .discard_last()
+            .map_err(|e| StoreError::Write(e.to_string()))
     }
 }

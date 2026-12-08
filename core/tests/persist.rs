@@ -269,7 +269,8 @@ fn decision_logged_but_not_snapshotted_is_applied_once() {
         report,
         ReplayReport {
             applied: 1,
-            skipped: 0
+            skipped: 0,
+            torn_tail: false
         }
     );
     assert_eq!(delete_tasks_for(&mut r, "contacts:greg"), 1);
@@ -284,7 +285,8 @@ fn decision_logged_but_not_snapshotted_is_applied_once() {
         report,
         ReplayReport {
             applied: 0,
-            skipped: 0
+            skipped: 0,
+            torn_tail: false
         }
     );
     assert_eq!(delete_tasks_for(&mut again, "contacts:greg"), 1);
@@ -306,7 +308,8 @@ fn merge_logged_but_not_snapshotted_is_applied_once() {
         report,
         ReplayReport {
             applied: 1,
-            skipped: 0
+            skipped: 0,
+            torn_tail: false
         }
     );
     let Card::Merge(mc) = &m else { unreachable!() };
@@ -359,7 +362,8 @@ fn undo_logged_but_not_snapshotted_is_replayed() {
         report,
         ReplayReport {
             applied: 1,
-            skipped: 0
+            skipped: 0,
+            torn_tail: false
         }
     );
     // As if never decided ...
@@ -408,7 +412,8 @@ fn replaying_a_decision_for_a_card_that_no_longer_resolves_is_skipped() {
         report,
         ReplayReport {
             applied: 1,
-            skipped: 2
+            skipped: 2,
+            torn_tail: false
         }
     );
     assert_eq!(r.applied_log_entries(), 4);
@@ -570,4 +575,22 @@ fn undoing_the_expansion_is_refused_when_a_child_was_decided() {
         Err(SessionError::CannotUndoGraphChanged)
     ));
     assert_eq!(r.log().len(), before);
+}
+
+#[test]
+fn a_torn_last_entry_is_reported_and_not_applied() {
+    let (mut s, old) = session_with_one_snapshotted_decision();
+    let greg = card_named(&s, "Greg Hollis");
+    s.decide(&greg, cut(), now()).unwrap();
+    let mut store = store_of(&s);
+    // The cut's append was cut short by a crash: half its bytes are there.
+    let last = store.entries.pop().unwrap();
+    store.entries.push(last[..last.len() / 2].to_vec());
+    let (mut r, report) = restore_reporting(Some(&old), store).unwrap();
+    assert!(report.torn_tail);
+    assert_eq!(report.applied, 0);
+    assert_eq!(r.applied_log_entries(), 1);
+    assert_eq!(delete_tasks_for(&mut r, "contacts:greg"), 0);
+    // The cut was never acknowledged: the card is open again.
+    assert!(pool_refs(&r).contains(&card_ref(&greg)));
 }
