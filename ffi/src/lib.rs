@@ -9,9 +9,11 @@ use scissors_core::decisions::DecisionLog;
 use scissors_core::model::DeviceId;
 use scissors_core::Session;
 
+mod contacts;
 mod errors;
 mod stores;
 
+pub use contacts::{AccountInput, ContactInput, ReadScopeView, SourceSummaryView};
 pub use errors::{FfiError, StoreFailure};
 use stores::CallbackLog;
 pub use stores::{LogStoreCallback, SnapshotStoreCallback};
