@@ -11,6 +11,26 @@ bridge crate `scissors-ffi`. The iOS app depends on it.
 
 The Xcode scheme may be named `ScissorsCore-Package` instead of `ScissorsCore`; check with `xcodebuild -list` in `apple/ScissorsCore`.
 
+Simulator names depend on the iOS runtimes you have installed. If `iPhone 16`
+isn't found, list them with `xcrun simctl list devices available` and use
+`-destination 'platform=iOS Simulator,id=<UDID>'`.
+
+### Troubleshooting
+
+- **`can't find crate for core` / "the `aarch64-apple-ios` target may not be
+  installed", even though `rustup target add` says it is:** the `cargo` and
+  `rustc` on your PATH aren't rustup's (usually Homebrew's `rust`, which can't
+  see rustup targets). Check with `which -a cargo rustc` and
+  `rustc --print sysroot`; the sysroot must be under `~/.rustup/toolchains/`.
+  Put `export PATH="$HOME/.cargo/bin:$PATH"` in `~/.zshrc` **after** the
+  `eval "$(brew shellenv)"` line. Keep Homebrew's `rust` installed if other
+  formulas (e.g. `node`) depend on it; the PATH order is what matters.
+- **`swift test` fails with `cannot find 'uniffi_scissors_ffi_…' in scope` or
+  `extra argument … in call`:** the XCFramework is older than the generated
+  Swift (for example after pulling Rust changes). Rerun
+  `scripts/build-apple.sh`, then `rm -rf apple/ScissorsCore/.build` and test
+  again. Always rebuild the Rust side after pulling changes to `core/` or `ffi/`.
+
 The script builds static libraries for `aarch64-apple-ios`, the simulator
 (`x86_64-apple-ios` + `aarch64-apple-ios-sim`, joined with `lipo`) and macOS
 (`x86_64-apple-darwin` + `aarch64-apple-darwin`, joined with `lipo`), and
