@@ -35,8 +35,16 @@ pub struct ContactInput {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum ReadScopeView {
+    /// Every contact in the account. A read that loses too much of the
+    /// account is not trusted: see `SourceSummaryView::suspect_drop`.
     Full,
+    /// Only some contacts (limited access): nothing is reported gone.
     Limited,
+    /// The app knows the account itself is gone from the device (its
+    /// container was removed): processed like `Full` without the
+    /// suspect-drop guard, so the account's people become one
+    /// mass-disappearance card (or verified cuts).
+    AccountRemoved,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
@@ -45,6 +53,13 @@ pub struct SourceSummaryView {
     pub updated: u32,
     pub verified_cuts: u32,
     pub new_cards: u32,
+    /// The `Full` read would have made too much of the account disappear
+    /// (half or more of it and at least 20 people, or all of it) to be
+    /// trusted: it was taken in as `Limited`, so nothing was reported gone
+    /// and no cut was verified. Typical causes: permission revoked, account
+    /// signed out, a sync still filling in. Re-read later; if the app
+    /// knows the account was removed, read it with `AccountRemoved`.
+    pub suspect_drop: bool,
 }
 
 fn clamp(n: usize) -> u32 {
@@ -58,6 +73,7 @@ impl From<SourceSummary> for SourceSummaryView {
             updated: clamp(s.updated),
             verified_cuts: clamp(s.verified_cuts),
             new_cards: clamp(s.new_cards),
+            suspect_drop: s.suspect_drop,
         }
     }
 }
@@ -67,6 +83,7 @@ impl From<ReadScopeView> for ReadScope {
         match s {
             ReadScopeView::Full => ReadScope::Full,
             ReadScopeView::Limited => ReadScope::Limited,
+            ReadScopeView::AccountRemoved => ReadScope::AccountRemoved,
         }
     }
 }

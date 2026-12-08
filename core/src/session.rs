@@ -7,7 +7,7 @@ use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
-use crate::config::FREQUENCY_REASK_DAYS;
+use crate::config::{FREQUENCY_REASK_DAYS, SUSPECT_DROP_FRACTION, SUSPECT_DROP_MIN};
 use crate::decisions::log::LogEntry;
 use crate::decisions::{
     Action, Decision, DecisionId, DecisionLog, LogError, LogStore, MergeResolution,
@@ -373,6 +373,16 @@ impl<S: LogStore> Session<S> {
     /// With [`ReadScope::Limited`] only the records given were seen, so the
     /// rest of the source is assumed unchanged and nothing is reported as
     /// gone; new and edited records are still taken in.
+    ///
+    /// A [`ReadScope::Full`] read that would make too much of the source
+    /// disappear unexpectedly (`config::SUSPECT_DROP_FRACTION`, at least
+    /// `SUSPECT_DROP_MIN`, or every known record when any loss is
+    /// unexpected) is taken in as `Limited` and reported as
+    /// `SourceSummary::suspect_drop`: a revoked permission, a signed-out
+    /// account or a sync in progress must not verify cuts or offer to let
+    /// people go. Records the user cut (decided or still being removed) are
+    /// expected to go and don't count. [`ReadScope::AccountRemoved`] skips
+    /// the guard.
     pub fn reconcile_source(
         &mut self,
         source: &Source,
@@ -400,8 +410,38 @@ impl<S: LogStore> Session<S> {
             .all_records()
             .filter(|r| in_source(r, source))
             .collect();
+        let in_graph = self.record_decisions();
+        let suspect_drop = scope == ReadScope::Full && {
+            let seen: BTreeSet<&RecordId> = fresh.iter().map(|r| &r.id).collect();
+            let survivors = known.iter().filter(|r| seen.contains(&r.id)).count();
+            // Cuts the user made are expected to go; anything else is not.
+            let unexpected = known
+                .iter()
+                .filter(|r| !seen.contains(&r.id))
+                .filter(|r| {
+                    let cut = matches!(
+                        in_graph.get(&r.id),
+                        Some(RemovedDecision {
+                            action: Action::Cut { .. },
+                            ..
+                        })
+                    );
+                    !cut && !self.has_pending_cut(&r.id)
+                })
+                .count();
+            unexpected > 0
+                && (survivors == 0
+                    || (unexpected >= SUSPECT_DROP_MIN
+                        && unexpected as f64 >= SUSPECT_DROP_FRACTION * known.len() as f64))
+        };
+        // A suspect read is not trusted to show what is gone.
+        let scope = if suspect_drop {
+            ReadScope::Limited
+        } else {
+            scope
+        };
         let fresh = match scope {
-            ReadScope::Full => fresh,
+            ReadScope::Full | ReadScope::AccountRemoved => fresh,
             ReadScope::Limited => {
                 let seen: BTreeSet<&RecordId> = fresh.iter().map(|r| &r.id).collect();
                 let unseen: Vec<Record> = known
@@ -414,7 +454,6 @@ impl<S: LogStore> Session<S> {
                 all
             }
         };
-        let in_graph = self.record_decisions();
         let decided = |r: &RecordId| {
             let d = if self.graph.record(r).is_some() {
                 in_graph.get(r)
@@ -432,6 +471,7 @@ impl<S: LogStore> Session<S> {
             updated: rec.updated.len(),
             verified_cuts: rec.verified_cuts.len(),
             new_cards: 0,
+            suspect_drop,
         };
         let before = self.verifications.len();
         self.absorb(rec)?;

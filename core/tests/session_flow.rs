@@ -1412,7 +1412,8 @@ fn limited_read_never_reports_disappearances() {
             added: 0,
             updated: 0,
             verified_cuts: 0,
-            new_cards: 0
+            new_cards: 0,
+            suspect_drop: false
         }
     );
     assert!(verification_cards(&s).is_empty());
@@ -1505,7 +1506,8 @@ fn full_read_matches_reconcile_plus_absorb() {
             added: 1,
             updated: 1,
             verified_cuts: 1,
-            new_cards: 2
+            new_cards: 2,
+            suspect_drop: false
         }
     );
     assert_eq!(new.graph(), old.graph());
@@ -2048,4 +2050,127 @@ fn undoing_one_verified_cut_keeps_another_cut_made_in_the_same_second() {
         })
         .collect();
     assert_eq!(reappeared, vec![vec![greg_id]]);
+}
+
+// ---- Final review item 5: a read that loses most of a source is suspect ----
+
+fn session_with_contacts(n: usize) -> (scissors_core::Session<MemoryLogStore>, Vec<Record>) {
+    use scissors_core::decisions::DecisionLog;
+    use scissors_core::graph::Graph;
+    let mut s = scissors_core::Session::new(
+        Graph::default(),
+        DecisionLog::open(MemoryLogStore::default()).unwrap(),
+        DeviceId("iphone".into()),
+        BATCH_SEED,
+        Box::new(ChaCha8Rng::seed_from_u64(ID_SEED)),
+        COUNTRY.into(),
+    );
+    let all: Vec<Record> = (0..n)
+        .map(|i| {
+            let mut r = new_contact(&format!("contacts:p{i:03}"), &format!("Person {i:03}"));
+            r.last_interaction = Some(days_ago(800));
+            r
+        })
+        .collect();
+    s.reconcile_source(&phone_source(), all.clone(), ReadScope::Full, now())
+        .unwrap();
+    (s, all)
+}
+
+fn graph_contacts(s: &scissors_core::Session<MemoryLogStore>) -> usize {
+    s.graph()
+        .all_records()
+        .filter(|r| matches!(r.source, Source::Contacts(_)))
+        .count()
+}
+
+#[test]
+fn a_full_read_of_nothing_for_a_large_source_is_suspect() {
+    let (mut s, _) = session_with_contacts(100);
+    let sum = s
+        .reconcile_source(&phone_source(), vec![], ReadScope::Full, now())
+        .unwrap();
+    assert!(sum.suspect_drop);
+    assert_eq!((sum.new_cards, sum.verified_cuts), (0, 0));
+    assert!(verification_cards(&s).is_empty());
+    assert_eq!(graph_contacts(&s), 100);
+}
+
+#[test]
+fn losing_more_than_half_of_a_source_is_suspect() {
+    let (mut s, all) = session_with_contacts(100);
+    let sum = s
+        .reconcile_source(&phone_source(), all[..40].to_vec(), ReadScope::Full, now())
+        .unwrap();
+    assert!(sum.suspect_drop);
+    assert_eq!(sum.new_cards, 0);
+    assert_eq!(graph_contacts(&s), 100);
+}
+
+#[test]
+fn losing_less_than_half_is_a_normal_mass_disappearance() {
+    let (mut s, all) = session_with_contacts(100);
+    let sum = s
+        .reconcile_source(&phone_source(), all[..70].to_vec(), ReadScope::Full, now())
+        .unwrap();
+    assert!(!sum.suspect_drop);
+    assert_eq!(sum.new_cards, 1);
+    assert!(matches!(
+        verification_cards(&s)[..],
+        [Card::Verification {
+            kind: VerificationKind::MassDisappearance { count: 30, .. },
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn an_account_the_app_knows_was_removed_is_processed_normally() {
+    let (mut s, _) = session_with_contacts(100);
+    let sum = s
+        .reconcile_source(&phone_source(), vec![], ReadScope::AccountRemoved, now())
+        .unwrap();
+    assert!(!sum.suspect_drop);
+    assert_eq!(sum.new_cards, 1);
+}
+
+#[test]
+fn a_small_source_read_as_empty_is_suspect() {
+    let (mut s, _) = session_with_contacts(10);
+    let sum = s
+        .reconcile_source(&phone_source(), vec![], ReadScope::Full, now())
+        .unwrap();
+    assert!(sum.suspect_drop);
+    assert_eq!(sum.new_cards, 0);
+    // A single contact gone from a small source is a normal disappearance.
+    let (mut s, all) = session_with_contacts(10);
+    let sum = s
+        .reconcile_source(&phone_source(), all[1..].to_vec(), ReadScope::Full, now())
+        .unwrap();
+    assert!(!sum.suspect_drop);
+    assert_eq!(sum.new_cards, 1);
+}
+
+/// Contacts the user cut are expected to go: they don't count towards a
+/// suspect drop, so pruning most of an account still verifies the cuts.
+#[test]
+fn cuts_carried_out_are_not_a_suspect_drop() {
+    let (mut s, all) = session_with_contacts(40);
+    for r in &all[..30] {
+        let node = s.graph().node_of(&r.id).unwrap().clone();
+        let card = Card::Node {
+            kind: scissors_core::deck::cards::classify_node(s.graph(), &node, now()),
+            node,
+        };
+        assert!(matches!(
+            s.decide(&card, cut_confirmed(), now()).unwrap(),
+            DecideOutcome::Recorded { .. }
+        ));
+    }
+    let sum = s
+        .reconcile_source(&phone_source(), all[30..].to_vec(), ReadScope::Full, now())
+        .unwrap();
+    assert!(!sum.suspect_drop);
+    assert_eq!(sum.verified_cuts, 30);
+    assert_eq!(graph_contacts(&s), 10);
 }

@@ -47,11 +47,31 @@ class ContactsTests(unittest.TestCase):
 
     def test_thirty_missing_in_full_read_is_one_mass_card(self):
         session = open_session()
-        everyone = [contact(n) for n in range(35)]
+        everyone = [contact(n) for n in range(70)]
         session.reconcile_contacts(ACCOUNT, everyone, ReadScopeView.FULL, 1000)
         summary = session.reconcile_contacts(
-            ACCOUNT, everyone[:5], ReadScopeView.FULL, 2000
+            ACCOUNT, everyone[:40], ReadScopeView.FULL, 2000
         )
+        self.assertEqual(summary.new_cards, 1)
+        self.assertFalse(summary.suspect_drop)
+
+    def test_full_read_losing_most_of_the_account_is_suspect(self):
+        session = open_session()
+        everyone = [contact(n) for n in range(100)]
+        session.reconcile_contacts(ACCOUNT, everyone, ReadScopeView.FULL, 1000)
+        summary = session.reconcile_contacts(ACCOUNT, [], ReadScopeView.FULL, 2000)
+        self.assertTrue(summary.suspect_drop)
+        self.assertEqual(summary.new_cards, 0)
+        self.assertEqual(summary.verified_cuts, 0)
+
+    def test_account_removed_skips_the_suspect_guard(self):
+        session = open_session()
+        everyone = [contact(n) for n in range(100)]
+        session.reconcile_contacts(ACCOUNT, everyone, ReadScopeView.FULL, 1000)
+        summary = session.reconcile_contacts(
+            ACCOUNT, [], ReadScopeView.ACCOUNT_REMOVED, 2000
+        )
+        self.assertFalse(summary.suspect_drop)
         self.assertEqual(summary.new_cards, 1)
 
     def test_linked_identifiers_are_taken_in(self):

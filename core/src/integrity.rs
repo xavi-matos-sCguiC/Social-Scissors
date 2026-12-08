@@ -27,6 +27,10 @@ pub enum ReadScope {
     /// Only some records (e.g. limited contacts access): nothing missing is
     /// reported, but new and edited records are taken in.
     Limited,
+    /// The app knows the whole account is gone (removed from the device):
+    /// like `Full`, without the suspect-drop guard, so its records become
+    /// verified cuts or one mass-disappearance card (§6.7).
+    AccountRemoved,
 }
 
 /// What a source re-read changed.
@@ -37,6 +41,10 @@ pub struct SourceSummary {
     pub verified_cuts: usize,
     /// Verification cards that were not already waiting.
     pub new_cards: usize,
+    /// A `Full` read lost too much of the source to be trusted (see
+    /// `config::SUSPECT_DROP_FRACTION`): it was taken in as `Limited`, so
+    /// nothing was reported gone and no cut was verified.
+    pub suspect_drop: bool,
 }
 
 /// True when the record belongs to `source`. Contacts accounts compare by

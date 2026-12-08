@@ -26,6 +26,14 @@ pub const BOT_MIN_SIGNALS: usize = 3;
 pub const NAME_SIMILARITY: f64 = 0.90;
 pub const DUP_MIN_SHARED_MUTUALS: u32 = 3;
 pub const MASS_DISAPPEARANCE_MIN: usize = 20;
+/// A full read that would make at least this fraction of a source's known
+/// records disappear unexpectedly, and at least `SUSPECT_DROP_MIN` of them,
+/// is not trusted (permission revoked, account signed out, a sync still
+/// filling in): it is taken in as a limited read and reported as
+/// `suspect_drop`. A read that keeps none of a source's records and loses
+/// any unexpectedly is suspect whatever the count.
+pub const SUSPECT_DROP_FRACTION: f64 = 0.5;
+pub const SUSPECT_DROP_MIN: usize = 20;
 /// Most nodes one merge suggestion may hold. Larger linked groups (often a
 /// shared switchboard number or a chain of reused emails) are offered as
 /// their strongest separate pairs instead.

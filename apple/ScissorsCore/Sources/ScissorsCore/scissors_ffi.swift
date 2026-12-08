@@ -2484,14 +2484,32 @@ public struct SourceSummaryView: Equatable, Hashable {
     public var updated: UInt32
     public var verifiedCuts: UInt32
     public var newCards: UInt32
+    /**
+     * The `Full` read would have made too much of the account disappear
+     * (half or more of it and at least 20 people, or all of it) to be
+     * trusted: it was taken in as `Limited`, so nothing was reported gone
+     * and no cut was verified. Typical causes: permission revoked, account
+     * signed out, a sync still filling in. Re-read later; if the app
+     * knows the account was removed, read it with `AccountRemoved`.
+     */
+    public var suspectDrop: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(added: UInt32, updated: UInt32, verifiedCuts: UInt32, newCards: UInt32) {
+    public init(added: UInt32, updated: UInt32, verifiedCuts: UInt32, newCards: UInt32, 
+        /**
+         * The `Full` read would have made too much of the account disappear
+         * (half or more of it and at least 20 people, or all of it) to be
+         * trusted: it was taken in as `Limited`, so nothing was reported gone
+         * and no cut was verified. Typical causes: permission revoked, account
+         * signed out, a sync still filling in. Re-read later; if the app
+         * knows the account was removed, read it with `AccountRemoved`.
+         */suspectDrop: Bool) {
         self.added = added
         self.updated = updated
         self.verifiedCuts = verifiedCuts
         self.newCards = newCards
+        self.suspectDrop = suspectDrop
     }
 
     
@@ -2513,7 +2531,8 @@ public struct FfiConverterTypeSourceSummaryView: FfiConverterRustBuffer {
                 added: FfiConverterUInt32.read(from: &buf), 
                 updated: FfiConverterUInt32.read(from: &buf), 
                 verifiedCuts: FfiConverterUInt32.read(from: &buf), 
-                newCards: FfiConverterUInt32.read(from: &buf)
+                newCards: FfiConverterUInt32.read(from: &buf), 
+                suspectDrop: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -2522,6 +2541,7 @@ public struct FfiConverterTypeSourceSummaryView: FfiConverterRustBuffer {
         FfiConverterUInt32.write(value.updated, into: &buf)
         FfiConverterUInt32.write(value.verifiedCuts, into: &buf)
         FfiConverterUInt32.write(value.newCards, into: &buf)
+        FfiConverterBool.write(value.suspectDrop, into: &buf)
     }
 }
 
@@ -3630,8 +3650,22 @@ public func FfiConverterTypePreconditionView_lift(_ buf: RustBuffer) throws -> P
 
 public enum ReadScopeView: Equatable, Hashable {
     
+    /**
+     * Every contact in the account. A read that loses too much of the
+     * account is not trusted: see `SourceSummaryView::suspect_drop`.
+     */
     case full
+    /**
+     * Only some contacts (limited access): nothing is reported gone.
+     */
     case limited
+    /**
+     * The app knows the account itself is gone from the device (its
+     * container was removed): processed like `Full` without the
+     * suspect-drop guard, so the account's people become one
+     * mass-disappearance card (or verified cuts).
+     */
+    case accountRemoved
 
 
 
@@ -3657,6 +3691,8 @@ public struct FfiConverterTypeReadScopeView: FfiConverterRustBuffer {
         
         case 2: return .limited
         
+        case 3: return .accountRemoved
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -3671,6 +3707,10 @@ public struct FfiConverterTypeReadScopeView: FfiConverterRustBuffer {
         
         case .limited:
             writeInt(&buf, Int32(2))
+        
+        
+        case .accountRemoved:
+            writeInt(&buf, Int32(3))
         
         }
     }
