@@ -1,3 +1,9 @@
 [workspace]
 members = ["core", "ffi"]
 resolver = "2"
+
+# Panics must stay "unwind" (the default) in every profile: the FFI relies on
+# UniFFI catching panics at the boundary and reporting them to Swift as
+# errors. `panic = "abort"` would turn any panic into an app crash.
+[profile.release]
+panic = "unwind"

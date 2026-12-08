@@ -67,6 +67,14 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(report.applied, 0)
         self.assertEqual(report.skipped, 0)
 
+    def test_open_writes_the_snapshot_once(self):
+        log = MemoryLog([b'{"v":99,"d":{}}'])
+        snapshots = MemorySnapshots()
+        session = open_session(log, snapshots)
+        self.assertEqual(session.replay_report().skipped, 1)
+        self.assertEqual(snapshots.writes, 1)
+        self.assertEqual(json.loads(snapshots.data)["applied_log_entries"], 1)
+
     def test_short_entropy_is_rejected(self):
         with self.assertRaises(FfiError.BadEntropy):
             open_session(entropy=bytes(31))
@@ -101,7 +109,7 @@ class SessionTests(unittest.TestCase):
     def test_save_writes_a_snapshot_that_reopens(self):
         log, snapshots = MemoryLog(), MemorySnapshots()
         open_session(log, snapshots).save()
-        self.assertEqual(snapshots.writes, 1)
+        self.assertEqual(snapshots.writes, 2)  # open, then save
         self.assertEqual(json.loads(snapshots.data)["version"], 1)
         reopened = open_session(log, snapshots)
         self.assertEqual(reopened.replay_report().applied, 0)
@@ -118,13 +126,24 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(caught.exception.found, 0)
 
     def test_failed_snapshot_write_is_a_store_error(self):
+        class FailingAfterOpen(MemorySnapshots):
+            def write_atomic(self, data):
+                if self.writes >= 1:
+                    raise StoreFailure.Io(message="disk full")
+                super().write_atomic(data)
+
+        session = open_session(snapshots=FailingAfterOpen())
+        with self.assertRaises(FfiError.Store) as caught:
+            session.save()
+        self.assertIn("disk full", caught.exception.message)
+
+    def test_failed_snapshot_write_on_open_is_a_store_error(self):
         class Failing(MemorySnapshots):
             def write_atomic(self, data):
                 raise StoreFailure.Io(message="disk full")
 
-        session = open_session(snapshots=Failing())
         with self.assertRaises(FfiError.Store) as caught:
-            session.save()
+            open_session(snapshots=Failing())
         self.assertIn("disk full", caught.exception.message)
 
     def test_concurrent_calls_serialize(self):
@@ -145,7 +164,7 @@ class SessionTests(unittest.TestCase):
         for t in threads:
             t.join()
         self.assertEqual(errors, [])
-        self.assertEqual(snapshots.writes, 400)
+        self.assertEqual(snapshots.writes, 1 + 400)  # open, then the saves
 
 
 if __name__ == "__main__":

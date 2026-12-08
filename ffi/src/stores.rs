@@ -33,7 +33,7 @@ pub trait SnapshotStoreCallback: Send + Sync {
 }
 
 /// Adapts the app's [`LogStoreCallback`] to the core's [`LogStore`].
-pub struct CallbackLog(pub Arc<dyn LogStoreCallback>);
+pub(crate) struct CallbackLog(pub(crate) Arc<dyn LogStoreCallback>);
 
 impl LogStore for CallbackLog {
     fn append_durable(&mut self, bytes: &[u8]) -> Result<(), StoreError> {

@@ -13,7 +13,8 @@ mod errors;
 mod stores;
 
 pub use errors::{FfiError, StoreFailure};
-pub use stores::{CallbackLog, LogStoreCallback, SnapshotStoreCallback};
+use stores::CallbackLog;
+pub use stores::{LogStoreCallback, SnapshotStoreCallback};
 
 uniffi::setup_scaffolding!();
 
@@ -75,7 +76,8 @@ impl ScissorsSession {
 impl ScissorsSession {
     /// Restores the session: reads the snapshot, opens the decision log,
     /// replays entries written after the snapshot and recovers interrupted
-    /// tasks (§11.4). `entropy` is 32 bytes of OS randomness for decision ids.
+    /// tasks (§11.4), then writes the snapshot so it reflects all of that.
+    /// `entropy` is 32 bytes of OS randomness for decision ids.
     #[uniffi::constructor]
     pub fn open(
         config: SessionConfig,
@@ -100,8 +102,11 @@ impl ScissorsSession {
             config.default_country,
             config.batch_seed,
         )?;
+        let state = State { session, snapshots };
+        // Replay and restart recovery changed the state (ruling R12).
+        state.persist()?;
         Ok(Arc::new(Self {
-            inner: Mutex::new(State { session, snapshots }),
+            inner: Mutex::new(state),
             report: ReplayReportView {
                 applied: report.applied as u64,
                 skipped: report.skipped as u64,
@@ -187,5 +192,62 @@ mod tests {
         .join()
         .unwrap_err();
         assert!(matches!(session.save(), Err(FfiError::Internal { .. })));
+    }
+
+    /// A log of entries this build doesn't understand: each is kept and
+    /// skipped, which still counts as applied to the snapshot.
+    struct FixedLog(Vec<Vec<u8>>);
+    impl LogStoreCallback for FixedLog {
+        fn append_durable(&self, _: Vec<u8>) -> Result<(), StoreFailure> {
+            Ok(())
+        }
+        fn read_all(&self) -> Result<Vec<Vec<u8>>, StoreFailure> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingSnapshots(Mutex<Option<Vec<u8>>>);
+    impl SnapshotStoreCallback for RecordingSnapshots {
+        fn read(&self) -> Result<Option<Vec<u8>>, StoreFailure> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn write_atomic(&self, bytes: Vec<u8>) -> Result<(), StoreFailure> {
+            *self.0.lock().unwrap() = Some(bytes);
+            Ok(())
+        }
+    }
+
+    fn applied_in(snapshots: &RecordingSnapshots) -> u64 {
+        let bytes = snapshots.0.lock().unwrap().clone().expect("a snapshot");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        v["applied_log_entries"].as_u64().unwrap()
+    }
+
+    /// Ruling R12: replay and restart recovery change state, so `open`
+    /// writes the snapshot before it returns.
+    #[test]
+    fn open_writes_a_snapshot_that_catches_up_with_the_log() {
+        let config = || SessionConfig {
+            device_id: "d".into(),
+            default_country: "US".into(),
+            batch_seed: 1,
+        };
+        let snapshots = Arc::new(RecordingSnapshots::default());
+        // A snapshot that reflects an empty log.
+        ScissorsSession::open(
+            config(),
+            Arc::new(FixedLog(vec![])),
+            snapshots.clone(),
+            vec![0; 32],
+        )
+        .unwrap();
+        assert_eq!(applied_in(&snapshots), 0);
+        // The log is now one entry ahead of the snapshot.
+        let log = FixedLog(vec![br#"{"v":99,"d":{}}"#.to_vec()]);
+        let session =
+            ScissorsSession::open(config(), Arc::new(log), snapshots.clone(), vec![0; 32]).unwrap();
+        assert_eq!(session.replay_report().skipped, 1);
+        assert_eq!(applied_in(&snapshots), 1);
     }
 }
