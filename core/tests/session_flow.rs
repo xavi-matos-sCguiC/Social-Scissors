@@ -1965,3 +1965,87 @@ fn needs_answer_matches_what_decide_asks_for() {
     // Still unclear, but answered: no longer asked.
     assert!(!s.needs_answer(&u, now()));
 }
+
+// ---- Final review item 4: undo keeps other people's reappearance memory ----
+
+/// Decides a Keep or Cut, answering the frequency question first if asked.
+fn decide_final(s: &mut scissors_core::Session<MemoryLogStore>, name: &str, a: Action) {
+    let c = card_named(s, name);
+    if s.decide(&c, a.clone(), now()).unwrap() == DecideOutcome::NeedsAnswerFirst {
+        s.decide(&c, answer(FrequencyAnswer::Never), now()).unwrap();
+        let c = card_named(s, name);
+        assert!(matches!(
+            s.decide(&c, a, now()).unwrap(),
+            DecideOutcome::Recorded { .. }
+        ));
+    }
+}
+
+fn contacts_of(s: &scissors_core::Session<MemoryLogStore>) -> Vec<Record> {
+    s.graph()
+        .all_records()
+        .filter(|r| matches!(r.source, Source::Contacts(_)))
+        .cloned()
+        .collect()
+}
+
+fn finish_deletes(s: &mut scissors_core::Session<MemoryLogStore>) {
+    let ids: Vec<_> = s
+        .queue()
+        .tasks()
+        .iter()
+        .filter(|t| {
+            matches!(t.kind, TaskKind::DeleteContact { .. }) && t.state == TaskState::Pending
+        })
+        .map(|t| t.id.clone())
+        .collect();
+    for id in ids {
+        s.queue().mark_done(&id).unwrap();
+    }
+}
+
+#[test]
+fn undoing_one_verified_cut_keeps_another_cut_made_in_the_same_second() {
+    let mut s = demo_session();
+    let src = Source::Contacts(phone_account());
+    let greg_id = RecordId("contacts:greg".into());
+    let rosa_id = RecordId("contacts:rosa".into());
+    let greg = s.graph().record(&greg_id).cloned().unwrap();
+    let rosa = s.graph().record(&rosa_id).cloned().unwrap();
+    // Two cuts with the same action at the same time.
+    decide_final(&mut s, "Greg Hollis", cut_confirmed());
+    decide_final(&mut s, "Rosa Díaz", cut_confirmed());
+    finish_deletes(&mut s);
+    let without: Vec<Record> = contacts_of(&s)
+        .into_iter()
+        .filter(|r| r.id != greg_id && r.id != rosa_id)
+        .collect();
+    let sum = s
+        .reconcile_source(&src, without.clone(), ReadScope::Full, now())
+        .unwrap();
+    assert_eq!(sum.verified_cuts, 2);
+
+    // Undo Rosa's cut only.
+    s.undo_last(now()).unwrap();
+
+    // Greg comes back: his cut is still remembered, so it is a reappearance.
+    let mut fresh = without;
+    fresh.push(greg);
+    fresh.push(rosa);
+    s.reconcile_source(&src, fresh, ReadScope::Full, now())
+        .unwrap();
+    let reappeared: Vec<Vec<RecordId>> = s
+        .pool(now())
+        .cards
+        .into_iter()
+        .filter_map(|c| match c {
+            Card::Verification {
+                kind: VerificationKind::Reappeared,
+                records,
+                ..
+            } => Some(records),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reappeared, vec![vec![greg_id]]);
+}

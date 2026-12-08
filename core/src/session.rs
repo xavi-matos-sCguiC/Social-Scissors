@@ -89,6 +89,18 @@ pub struct GraphUndo {
     records: Vec<(RecordId, Option<Record>)>,
 }
 
+/// The last final decision about a record a verified cut removed from the
+/// graph.
+///
+/// Public only so it can sit in a [`SessionSnapshot`](crate::persist::SessionSnapshot).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemovedDecision {
+    /// Which decision: an undo forgets exactly the records it decided.
+    pub id: DecisionId,
+    pub action: Action,
+    pub at: Timestamp,
+}
+
 /// How to reverse a decision's graph effect.
 ///
 /// Public only so it can sit in a [`SessionSnapshot`](crate::persist::SessionSnapshot);
@@ -137,7 +149,7 @@ pub struct Session<S: LogStore> {
     /// The last final decision about each record a verified cut removed from
     /// the graph, so a re-read that finds it again can tell it reappeared.
     /// Cleared when the record comes back.
-    pub(crate) removed_decisions: BTreeMap<RecordId, (Action, Timestamp)>,
+    pub(crate) removed_decisions: BTreeMap<RecordId, RemovedDecision>,
 }
 
 /// Later and Check hand the card back; it returns marked "Back from earlier".
@@ -285,7 +297,7 @@ impl<S: LogStore> Session<S> {
     /// The latest final decision about each record in the graph: on the card
     /// of the node that holds it now, or Keep or Cut on a reappeared card for
     /// it, whichever was logged last. Later, Check and answers are not final.
-    fn record_decisions(&self) -> BTreeMap<RecordId, (Action, Timestamp)> {
+    fn record_decisions(&self) -> BTreeMap<RecordId, RemovedDecision> {
         let order: BTreeMap<&DecisionId, usize> = self
             .log
             .decisions()
@@ -325,7 +337,14 @@ impl<S: LogStore> Session<S> {
             }
         }
         out.into_iter()
-            .map(|(r, (_, d))| (r, (d.action.clone(), d.at)))
+            .map(|(r, (_, d))| {
+                let rd = RemovedDecision {
+                    id: d.id.clone(),
+                    action: d.action.clone(),
+                    at: d.at,
+                };
+                (r, rd)
+            })
             .collect()
     }
 
@@ -397,11 +416,12 @@ impl<S: LogStore> Session<S> {
         };
         let in_graph = self.record_decisions();
         let decided = |r: &RecordId| {
-            if self.graph.record(r).is_some() {
-                in_graph.get(r).cloned()
+            let d = if self.graph.record(r).is_some() {
+                in_graph.get(r)
             } else {
-                self.removed_decisions.get(r).cloned()
-            }
+                self.removed_decisions.get(r)
+            };
+            d.map(|d| (d.action.clone(), d.at))
         };
         let pending_cut = |r: &RecordId| self.has_pending_cut(r);
         let mut rec = integrity::reconcile(source, &known, &fresh, &decided, &pending_cut, now);
@@ -861,16 +881,9 @@ impl<S: LogStore> Session<S> {
         if let Some(snap) = self.undo.remove(target) {
             self.apply_undo(snap);
         }
-        // A removed record no longer carries an undone decision.
-        let undone = self
-            .log
-            .decisions()
-            .into_iter()
-            .find(|d| &d.id == target)
-            .map(|d| (d.action.clone(), d.at));
-        if let Some(u) = undone {
-            self.removed_decisions.retain(|_, d| *d != u);
-        }
+        // A removed record no longer carries an undone decision. Matched by
+        // id: another decision with the same action and time stays.
+        self.removed_decisions.retain(|_, d| &d.id != target);
         // Tasks still running are settled by the queue when they finish.
         self.queue.undo(target, &self.graph);
     }

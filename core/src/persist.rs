@@ -8,15 +8,14 @@ use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
-use crate::decisions::{Action, DecisionId, DecisionLog, LogError, LogStore};
+use crate::decisions::{DecisionId, DecisionLog, LogError, LogStore};
 use crate::deck::batch::CalibrationHistory;
 use crate::deck::cards::Card;
 use crate::graph::Graph;
 use crate::guards::GuardSession;
 use crate::model::{DeviceId, RecordId};
-use crate::session::{Session, UndoInfo};
+use crate::session::{RemovedDecision, Session, UndoInfo};
 use crate::tasks::queue::Queue;
-use crate::time::Timestamp;
 
 /// Format version of [`SessionSnapshot`]. Fields added later carry
 /// `#[serde(default)]` and keep this version; a snapshot with a higher
@@ -39,7 +38,7 @@ pub struct SessionSnapshot {
     pub batch_seed: u64,
     /// Absent in snapshots written before it existed: none.
     #[serde(default)]
-    pub removed_decisions: BTreeMap<RecordId, (Action, Timestamp)>,
+    pub removed_decisions: BTreeMap<RecordId, RemovedDecision>,
 }
 
 #[derive(Debug, thiserror::Error)]
