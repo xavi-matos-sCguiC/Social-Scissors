@@ -21,6 +21,12 @@ final class MemoryLog: LogStoreCallback, @unchecked Sendable {
         defer { lock.unlock() }
         return entries
     }
+
+    func discardLast() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = entries.popLast()
+    }
 }
 
 final class MemorySnapshots: SnapshotStoreCallback, @unchecked Sendable {

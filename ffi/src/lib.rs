@@ -70,6 +70,15 @@ impl State {
                 message: format!("snapshot write failed: {e}"),
             })
     }
+
+    /// `persist` after the call already changed the session: a failure is
+    /// `NotSaved`, not `Store`, so the app doesn't repeat the change.
+    fn persist_change(&self) -> Result<(), FfiError> {
+        self.persist().map_err(|e| match e {
+            FfiError::Store { message } => FfiError::NotSaved { message },
+            other => other,
+        })
+    }
 }
 
 /// One open session. Calls from any thread are serialized by an internal
@@ -96,6 +105,13 @@ impl ScissorsSession {
     /// replays entries written after the snapshot and recovers interrupted
     /// tasks (§11.4), then writes the snapshot so it reflects all of that.
     /// `entropy` is 32 bytes of OS randomness for decision ids.
+    ///
+    /// Single instance: open at most one session per log and snapshot
+    /// store pair, and keep it for the app's lifetime. The lock inside a
+    /// session serializes its own callers only; two sessions (or an app
+    /// extension, widget or second process) over the same stores would
+    /// each append and snapshot from their own state and lose or misplace
+    /// decisions. Extensions must not open the app's stores.
     #[uniffi::constructor]
     pub fn open(
         config: SessionConfig,
@@ -218,6 +234,16 @@ mod tests {
         .join()
         .unwrap_err();
         assert!(matches!(session.save(), Err(FfiError::Internal { .. })));
+        // Reads report it too instead of an empty answer (final review item 9).
+        assert!(matches!(session.tasks(), Err(FfiError::Internal { .. })));
+        assert!(matches!(
+            session.due_retries(0),
+            Err(FfiError::Internal { .. })
+        ));
+        assert!(matches!(
+            session.pending_count(),
+            Err(FfiError::Internal { .. })
+        ));
     }
 
     /// A log of entries this build doesn't understand: each is kept and

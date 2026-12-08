@@ -234,7 +234,7 @@ impl ScissorsSession {
             Timestamp(now),
             joined,
         )?;
-        state.persist()?;
+        state.persist_change()?;
         Ok(summary.into())
     }
 }

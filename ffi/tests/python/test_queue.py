@@ -12,6 +12,7 @@ from scissors_ffi import (
 
 from test_deck import ACCOUNT, NOW, contact, cut, seeded, titled, answer
 from test_session import MemoryLog, MemorySnapshots, open_session
+from scissors_ffi import StoreFailure
 from scissors_ffi import FrequencyView, ReadScopeView, contact_version
 
 
@@ -209,6 +210,46 @@ class QueueTests(unittest.TestCase):
             ClaimView.STOPPED_FOR_VERIFICATION,
         )
         self.assertEqual(state_of(session, delete.id), "stopped_for_verification")
+
+    def test_snapshot_failure_after_a_change_is_not_saved(self):
+        class Flaky(MemorySnapshots):
+            fail = False
+
+            def write_atomic(self, data):
+                if self.fail:
+                    raise StoreFailure.Io(message="disk full")
+                super().write_atomic(data)
+
+        log, snapshots = MemoryLog(), Flaky()
+        session = seeded(1, log, snapshots)
+        card = titled(session.next_batch(NOW), "Given0 Family0")
+        before = snapshots.data
+        snapshots.fail = True
+        # The answer is logged and applied; only the snapshot is missing.
+        with self.assertRaises(FfiError.NotSaved) as caught:
+            session.decide(card.handle, answer(FrequencyView.RARELY), NOW)
+        self.assertIn("disk full", caught.exception.message)
+        self.assertEqual(len(log.entries), 1)
+        with self.assertRaises(FfiError.NotSaved):
+            session.decide(card.handle, cut(), NOW)
+        self.assertEqual(len(log.entries), 2)
+        backup = next(t for t in session.tasks() if t.kind.is_backup())
+        with self.assertRaises(FfiError.NotSaved):
+            session.claim(backup.id, PreconditionView.OK)
+        self.assertEqual(state_of(session, backup.id), "running")
+        with self.assertRaises(FfiError.NotSaved):
+            session.task_succeeded(backup.id)
+        self.assertEqual(state_of(session, backup.id), "done")
+        # Nothing was recorded by a plain save: that stays a store error.
+        with self.assertRaises(FfiError.Store):
+            session.save()
+        # Relaunch on the last snapshot that was written: the log brings
+        # both decisions back.
+        snapshots.fail = False
+        snapshots.data = before
+        reopened = open_session(log, snapshots)
+        self.assertEqual(reopened.replay_report().applied, 2)
+        self.assertTrue(any(t.kind.is_delete_contact() for t in reopened.tasks()))
 
     def test_failure_retries_and_due_retries(self):
         session = seeded(1)

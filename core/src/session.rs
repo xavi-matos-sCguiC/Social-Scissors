@@ -893,8 +893,15 @@ impl<S: LogStore> Session<S> {
         self.log.append(d.clone())?;
 
         // 4 and 5. Everything after the log write; replay reuses it.
-        let n = self.apply_logged(c, &d, now)?;
-        Ok(DecideOutcome::Recorded { tasks: n })
+        // `validate` ran first, so a graph error here means a bug: loud in
+        // debug builds here, where the decision was just made. Replay
+        // reaches `apply_logged` too and must skip such an entry, not panic.
+        let applied = self.apply_logged(c, &d, now);
+        debug_assert!(
+            !matches!(applied, Err(SessionError::Graph(_))),
+            "graph effect failed after validation"
+        );
+        Ok(DecideOutcome::Recorded { tasks: applied? })
     }
 
     /// Applies a decision already in the log: its graph effect (remembered
@@ -906,12 +913,10 @@ impl<S: LogStore> Session<S> {
         d: &Decision,
         now: Timestamp,
     ) -> Result<usize, SessionError> {
-        // Graph effects, remembered for Undo.
-        // `validate` ran first, so a graph error here means a bug; surface it
-        // rather than panic across the FFI boundary.
-        let effect = self.apply_graph_effect(c, &d.action, now);
-        debug_assert!(effect.is_ok(), "graph effect failed after validation");
-        if let Some(u) = effect? {
+        // Graph effects, remembered for Undo. A graph error is surfaced, not
+        // a panic across the FFI boundary: `decide` asserts on it in debug
+        // builds, replay skips the entry.
+        if let Some(u) = self.apply_graph_effect(c, &d.action, now)? {
             self.undo.insert(d.id.clone(), u);
         }
 

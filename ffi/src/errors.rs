@@ -22,8 +22,18 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for StoreFailure {
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum FfiError {
+    /// Storage failed before anything was recorded: the call changed
+    /// nothing.
     #[error("storage failed: {message}")]
     Store { message: String },
+    /// The call's change was made (a decision is durable in the log and
+    /// applied, a task moved on), but the snapshot could not be written.
+    /// The session in memory is current; `save` retries the write. If the
+    /// app quits first, the next `open` replays the logged decisions from
+    /// the last snapshot, and task progress since it is redone (tasks are
+    /// idempotent). Do not repeat the call.
+    #[error("done, but the session could not be saved: {message}")]
+    NotSaved { message: String },
     #[error("the saved session is from a newer version of the app (format {found})")]
     TooNew { found: u32 },
     #[error("the saved session can't be read: {message}")]

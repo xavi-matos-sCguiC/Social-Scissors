@@ -45,7 +45,19 @@ Calls that can fail are `throws`. Callers handle two kinds of error:
 
 `ScissorsSession.open` can fail with `FfiError.Store` when the snapshot
 store cannot be written: `open` writes the snapshot after replaying the log
-and recovering interrupted tasks.
+and recovering interrupted tasks. It fails with `FfiError.SnapshotMissing`
+when there is no snapshot but the log holds entries: never start a fresh
+session over that log.
+
+A mutating call that made its change but could not write the snapshot
+throws `FfiError.NotSaved`: the change stands (do not repeat the call);
+`save()` retries the write. `FfiError.Store` means nothing was recorded.
+
+Open one session per store pair for the app's lifetime; app extensions
+and widgets must not open the app's stores.
 
 Store callbacks (`LogStoreCallback`, `SnapshotStoreCallback`) run while the
-session holds its lock: they must not call back into the session.
+session holds its lock: they must not call back into the session. Each
+`appendDurable` must be atomic (whole or absent after a crash) and fsynced
+before it returns; `discardLast` removes a torn last entry when `open`
+finds one.

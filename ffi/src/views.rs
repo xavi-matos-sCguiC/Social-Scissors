@@ -459,7 +459,7 @@ impl ScissorsSession {
             .iter()
             .map(|c| card_view(&st.session, c, now))
             .collect();
-        st.persist()?;
+        st.persist_change()?;
         Ok(views)
     }
 
@@ -467,7 +467,8 @@ impl ScissorsSession {
     /// left the pool (decided, or its person gone or under verification)
     /// is `UnknownCard`. The decision is durable in the log before this
     /// returns `Recorded`; a guard or a missing answer writes nothing.
-    /// Writes the snapshot before returning (R10).
+    /// Writes the snapshot before returning (R10); if that fails after the
+    /// decision was recorded the error is `NotSaved` (the decision stands).
     pub fn decide(
         &self,
         handle: String,
@@ -492,7 +493,12 @@ impl ScissorsSession {
             }
             DecideOutcome::NeedsAnswerFirst => DecideResult::NeedsAnswerFirst,
         };
-        st.persist()?;
+        if matches!(result, DecideResult::Recorded { .. }) {
+            st.persist_change()?;
+        } else {
+            // Nothing was recorded.
+            st.persist()?;
+        }
         Ok(result)
     }
 
@@ -505,7 +511,7 @@ impl ScissorsSession {
             Some(g) => st.session.mistake(&g),
             None => None,
         };
-        st.persist()?;
+        st.persist_change()?;
         Ok(brk.map(break_view))
     }
 
@@ -514,7 +520,7 @@ impl ScissorsSession {
     pub fn keep_going(&self) -> Result<(), FfiError> {
         let mut st = self.lock()?;
         st.session.keep_going();
-        st.persist()
+        st.persist_change()
     }
 
     /// Undoes the most recent decision. Writes the snapshot before returning (R10).
@@ -522,7 +528,7 @@ impl ScissorsSession {
         let mut st = self.lock()?;
         st.session.undo_last(Timestamp(now))?;
         st.last_guard = None;
-        st.persist()
+        st.persist_change()
     }
 }
 
@@ -893,20 +899,17 @@ fn jitter_for(id: &TaskId) -> f64 {
 #[uniffi::export]
 impl ScissorsSession {
     /// Every task, oldest first.
-    pub fn tasks(&self) -> Vec<TaskView> {
-        // A poisoned lock can't be reported here; the next fallible call will.
-        let Ok(mut st) = self.lock() else {
-            return Vec::new();
-        };
+    pub fn tasks(&self) -> Result<Vec<TaskView>, FfiError> {
+        let mut st = self.lock()?;
         let st = &mut *st;
         let queue = st.session.queue();
         let tasks: Vec<Task> = queue.tasks().to_vec();
         let holds: Vec<Option<Hold>> = tasks.iter().map(|t| queue.hold(t)).collect();
-        tasks
+        Ok(tasks
             .iter()
             .zip(holds)
             .map(|(t, hold)| task_view(t, st.session.graph(), hold))
-            .collect()
+            .collect())
     }
 
     /// Tells the queue the app is about to run tasks and returns what may
@@ -915,7 +918,7 @@ impl ScissorsSession {
         let mut st = self.lock()?;
         let device = st.session.device().clone();
         let plan = st.session.queue().start_processing(&device);
-        st.persist()?;
+        st.persist_change()?;
         Ok(plan.into())
     }
 
@@ -935,7 +938,7 @@ impl ScissorsSession {
             .session
             .queue()
             .claim_and_check(&TaskId(task_id), &device, &check)?;
-        st.persist()?;
+        st.persist_change()?;
         Ok(outcome.into())
     }
 
@@ -943,7 +946,7 @@ impl ScissorsSession {
     pub fn task_succeeded(&self, task_id: String) -> Result<(), FfiError> {
         let mut st = self.lock()?;
         st.session.queue().on_success(&TaskId(task_id))?;
-        st.persist()
+        st.persist_change()
     }
 
     /// The claimed task failed; `now` is Unix seconds and times the retry.
@@ -960,7 +963,7 @@ impl ScissorsSession {
         st.session
             .queue()
             .on_error(&id, error, Timestamp(now), jitter_for(&id))?;
-        st.persist()
+        st.persist_change()
     }
 
     /// The user was sent out to a network or to Contacts. Writes the
@@ -968,37 +971,33 @@ impl ScissorsSession {
     pub fn mark_opened(&self, task_id: String) -> Result<(), FfiError> {
         let mut st = self.lock()?;
         st.session.queue().mark_opened(&TaskId(task_id))?;
-        st.persist()
+        st.persist_change()
     }
 
     /// The user says they did the step. Writes the snapshot before returning (R10).
     pub fn mark_done(&self, task_id: String) -> Result<(), FfiError> {
         let mut st = self.lock()?;
         st.session.queue().mark_done(&TaskId(task_id))?;
-        st.persist()
+        st.persist_change()
     }
 
     /// The user skipped the step. Writes the snapshot before returning (R10).
     pub fn mark_skipped(&self, task_id: String) -> Result<(), FfiError> {
         let mut st = self.lock()?;
         st.session.queue().mark_skipped(&TaskId(task_id))?;
-        st.persist()
+        st.persist_change()
     }
 
     /// Tasks whose retry time has come; claim each to run it again.
-    pub fn due_retries(&self, now: i64) -> Vec<String> {
-        let Ok(mut st) = self.lock() else {
-            return Vec::new();
-        };
-        task_ids(st.session.queue().due_retries(Timestamp(now)))
+    pub fn due_retries(&self, now: i64) -> Result<Vec<String>, FfiError> {
+        let mut st = self.lock()?;
+        Ok(task_ids(st.session.queue().due_retries(Timestamp(now))))
     }
 
     /// Tasks not yet settled.
-    pub fn pending_count(&self) -> u32 {
-        let Ok(mut st) = self.lock() else {
-            return 0;
-        };
-        u32::try_from(st.session.queue().pending_count()).unwrap_or(u32::MAX)
+    pub fn pending_count(&self) -> Result<u32, FfiError> {
+        let mut st = self.lock()?;
+        Ok(u32::try_from(st.session.queue().pending_count()).unwrap_or(u32::MAX))
     }
 }
 
@@ -1624,7 +1623,12 @@ mod tests {
         }
 
         fn state(s: &ScissorsSession, id: &str) -> String {
-            s.tasks().into_iter().find(|t| t.id == id).unwrap().state
+            s.tasks()
+                .unwrap()
+                .into_iter()
+                .find(|t| t.id == id)
+                .unwrap()
+                .state
         }
 
         /// Plan-1 Critical 2 through the FFI: a report that was running when
@@ -1664,6 +1668,7 @@ mod tests {
             session.decide(card.handle.clone(), cut, now().0).unwrap();
             let report = session
                 .tasks()
+                .unwrap()
                 .into_iter()
                 .find(|t| matches!(t.kind, TaskKindView::ApiReport { .. }))
                 .expect("a report task");
@@ -1684,7 +1689,7 @@ mod tests {
             for list in [&plan.background, &plan.user_steps, &plan.recheck] {
                 assert!(!list.contains(&report.id));
             }
-            assert!(reopened.due_retries(i64::MAX).is_empty());
+            assert!(reopened.due_retries(i64::MAX).unwrap().is_empty());
             assert!(matches!(
                 reopened.claim(report.id.clone(), PreconditionView::Ok),
                 Err(FfiError::WrongTaskState)

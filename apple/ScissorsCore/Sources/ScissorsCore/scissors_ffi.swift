@@ -985,14 +985,15 @@ public protocol ScissorsSessionProtocol: AnyObject, Sendable {
      * left the pool (decided, or its person gone or under verification)
      * is `UnknownCard`. The decision is durable in the log before this
      * returns `Recorded`; a guard or a missing answer writes nothing.
-     * Writes the snapshot before returning (R10).
+     * Writes the snapshot before returning (R10); if that fails after the
+     * decision was recorded the error is `NotSaved` (the decision stands).
      */
     func decide(handle: String, action: ActionInput, now: Int64) throws  -> DecideResult
     
     /**
      * Tasks whose retry time has come; claim each to run it again.
      */
-    func dueRetries(now: Int64)  -> [String]
+    func dueRetries(now: Int64) throws  -> [String]
     
     /**
      * The user dismissed the break suggestion; the mistake count restarts.
@@ -1032,7 +1033,7 @@ public protocol ScissorsSessionProtocol: AnyObject, Sendable {
     /**
      * Tasks not yet settled.
      */
-    func pendingCount()  -> UInt32
+    func pendingCount() throws  -> UInt32
     
     /**
      * Tells the queue the app is about to run tasks and returns what may
@@ -1054,7 +1055,7 @@ public protocol ScissorsSessionProtocol: AnyObject, Sendable {
     /**
      * Every task, oldest first.
      */
-    func tasks()  -> [TaskView]
+    func tasks() throws  -> [TaskView]
     
     /**
      * Undoes the most recent decision. Writes the snapshot before returning (R10).
@@ -1122,6 +1123,13 @@ open class ScissorsSession: ScissorsSessionProtocol, @unchecked Sendable {
      * replays entries written after the snapshot and recovers interrupted
      * tasks (§11.4), then writes the snapshot so it reflects all of that.
      * `entropy` is 32 bytes of OS randomness for decision ids.
+     *
+     * Single instance: open at most one session per log and snapshot
+     * store pair, and keep it for the app's lifetime. The lock inside a
+     * session serializes its own callers only; two sessions (or an app
+     * extension, widget or second process) over the same stores would
+     * each append and snapshot from their own state and lose or misplace
+     * decisions. Extensions must not open the app's stores.
      */
 public static func `open`(config: SessionConfig, log: LogStoreCallback, snapshots: SnapshotStoreCallback, entropy: Data)throws  -> ScissorsSession  {
     return try  FfiConverterTypeScissorsSession_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
@@ -1202,7 +1210,8 @@ open func claim(taskId: String, precondition: PreconditionView)throws  -> ClaimV
      * left the pool (decided, or its person gone or under verification)
      * is `UnknownCard`. The decision is durable in the log before this
      * returns `Recorded`; a guard or a missing answer writes nothing.
-     * Writes the snapshot before returning (R10).
+     * Writes the snapshot before returning (R10); if that fails after the
+     * decision was recorded the error is `NotSaved` (the decision stands).
      */
 open func decide(handle: String, action: ActionInput, now: Int64)throws  -> DecideResult  {
     return try  FfiConverterTypeDecideResult_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
@@ -1219,8 +1228,8 @@ open func decide(handle: String, action: ActionInput, now: Int64)throws  -> Deci
     /**
      * Tasks whose retry time has come; claim each to run it again.
      */
-open func dueRetries(now: Int64) -> [String]  {
-    return try!  FfiConverterSequenceString.lift(try! rustCall() {
+open func dueRetries(now: Int64)throws  -> [String]  {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
         uniffiCallStatus in
     uniffi_scissors_ffi_fn_method_scissorssession_due_retries(
             self.uniffiCloneHandle(),
@@ -1309,8 +1318,8 @@ open func nextBatch(now: Int64)throws  -> [CardView]  {
     /**
      * Tasks not yet settled.
      */
-open func pendingCount() -> UInt32  {
-    return try!  FfiConverterUInt32.lift(try! rustCall() {
+open func pendingCount()throws  -> UInt32  {
+    return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
         uniffiCallStatus in
     uniffi_scissors_ffi_fn_method_scissorssession_pending_count(
             self.uniffiCloneHandle(),uniffiCallStatus
@@ -1361,8 +1370,8 @@ open func taskSucceeded(taskId: String)throws   {try rustCallWithError(FfiConver
     /**
      * Every task, oldest first.
      */
-open func tasks() -> [TaskView]  {
-    return try!  FfiConverterSequenceTypeTaskView.lift(try! rustCall() {
+open func tasks()throws  -> [TaskView]  {
+    return try  FfiConverterSequenceTypeTaskView.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
         uniffiCallStatus in
     uniffi_scissors_ffi_fn_method_scissorssession_tasks(
             self.uniffiCloneHandle(),uniffiCallStatus
@@ -3296,7 +3305,21 @@ enum FfiError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
     
     
+    /**
+     * Storage failed before anything was recorded: the call changed
+     * nothing.
+     */
     case Store(message: String
+    )
+    /**
+     * The call's change was made (a decision is durable in the log and
+     * applied, a task moved on), but the snapshot could not be written.
+     * The session in memory is current; `save` retries the write. If the
+     * app quits first, the next `open` replays the logged decisions from
+     * the last snapshot, and task progress since it is redone (tasks are
+     * idempotent). Do not repeat the call.
+     */
+    case NotSaved(message: String
     )
     case TooNew(found: UInt32
     )
@@ -3358,31 +3381,34 @@ public struct FfiConverterTypeFfiError: FfiConverterRustBuffer {
         case 1: return .Store(
             message: try FfiConverterString.read(from: &buf)
             )
-        case 2: return .TooNew(
-            found: try FfiConverterUInt32.read(from: &buf)
-            )
-        case 3: return .Corrupt(
+        case 2: return .NotSaved(
             message: try FfiConverterString.read(from: &buf)
             )
-        case 4: return .LogBehindSnapshot(
+        case 3: return .TooNew(
+            found: try FfiConverterUInt32.read(from: &buf)
+            )
+        case 4: return .Corrupt(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 5: return .LogBehindSnapshot(
             applied: try FfiConverterUInt64.read(from: &buf), 
             found: try FfiConverterUInt64.read(from: &buf)
             )
-        case 5: return .SnapshotMissing(
+        case 6: return .SnapshotMissing(
             logEntries: try FfiConverterUInt64.read(from: &buf)
             )
-        case 6: return .UnknownCard
-        case 7: return .UnknownTask
-        case 8: return .WrongTaskState
-        case 9: return .NothingToUndo
-        case 10: return .CannotUndo(
+        case 7: return .UnknownCard
+        case 8: return .UnknownTask
+        case 9: return .WrongTaskState
+        case 10: return .NothingToUndo
+        case 11: return .CannotUndo(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 11: return .InvalidDecision(
+        case 12: return .InvalidDecision(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 12: return .BadEntropy
-        case 13: return .Internal(
+        case 13: return .BadEntropy
+        case 14: return .Internal(
             message: try FfiConverterString.read(from: &buf)
             )
 
@@ -3402,59 +3428,64 @@ public struct FfiConverterTypeFfiError: FfiConverterRustBuffer {
             FfiConverterString.write(message, into: &buf)
             
         
-        case let .TooNew(found):
+        case let .NotSaved(message):
             writeInt(&buf, Int32(2))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .TooNew(found):
+            writeInt(&buf, Int32(3))
             FfiConverterUInt32.write(found, into: &buf)
             
         
         case let .Corrupt(message):
-            writeInt(&buf, Int32(3))
+            writeInt(&buf, Int32(4))
             FfiConverterString.write(message, into: &buf)
             
         
         case let .LogBehindSnapshot(applied,found):
-            writeInt(&buf, Int32(4))
+            writeInt(&buf, Int32(5))
             FfiConverterUInt64.write(applied, into: &buf)
             FfiConverterUInt64.write(found, into: &buf)
             
         
         case let .SnapshotMissing(logEntries):
-            writeInt(&buf, Int32(5))
+            writeInt(&buf, Int32(6))
             FfiConverterUInt64.write(logEntries, into: &buf)
             
         
         case .UnknownCard:
-            writeInt(&buf, Int32(6))
-        
-        
-        case .UnknownTask:
             writeInt(&buf, Int32(7))
         
         
-        case .WrongTaskState:
+        case .UnknownTask:
             writeInt(&buf, Int32(8))
         
         
-        case .NothingToUndo:
+        case .WrongTaskState:
             writeInt(&buf, Int32(9))
         
         
-        case let .CannotUndo(reason):
+        case .NothingToUndo:
             writeInt(&buf, Int32(10))
-            FfiConverterString.write(reason, into: &buf)
-            
         
-        case let .InvalidDecision(reason):
+        
+        case let .CannotUndo(reason):
             writeInt(&buf, Int32(11))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case .BadEntropy:
+        case let .InvalidDecision(reason):
             writeInt(&buf, Int32(12))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case .BadEntropy:
+            writeInt(&buf, Int32(13))
         
         
         case let .Internal(message):
-            writeInt(&buf, Int32(13))
+            writeInt(&buf, Int32(14))
             FfiConverterString.write(message, into: &buf)
             
         }
@@ -4533,10 +4564,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scissors_ffi_checksum_method_scissorssession_claim() != 32886) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scissors_ffi_checksum_method_scissorssession_decide() != 24439) {
+    if (uniffi_scissors_ffi_checksum_method_scissorssession_decide() != 40076) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scissors_ffi_checksum_method_scissorssession_due_retries() != 29369) {
+    if (uniffi_scissors_ffi_checksum_method_scissorssession_due_retries() != 51725) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scissors_ffi_checksum_method_scissorssession_keep_going() != 16619) {
@@ -4557,7 +4588,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scissors_ffi_checksum_method_scissorssession_next_batch() != 5271) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scissors_ffi_checksum_method_scissorssession_pending_count() != 56489) {
+    if (uniffi_scissors_ffi_checksum_method_scissorssession_pending_count() != 42430) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scissors_ffi_checksum_method_scissorssession_start_processing() != 57738) {
@@ -4569,7 +4600,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scissors_ffi_checksum_method_scissorssession_task_succeeded() != 18851) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scissors_ffi_checksum_method_scissorssession_tasks() != 60958) {
+    if (uniffi_scissors_ffi_checksum_method_scissorssession_tasks() != 3698) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scissors_ffi_checksum_method_scissorssession_undo_last() != 11214) {
@@ -4590,7 +4621,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scissors_ffi_checksum_method_snapshotstorecallback_write_atomic() != 41466) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scissors_ffi_checksum_constructor_scissorssession_open() != 24244) {
+    if (uniffi_scissors_ffi_checksum_constructor_scissorssession_open() != 48809) {
         return InitializationResult.apiChecksumMismatch
     }
 
