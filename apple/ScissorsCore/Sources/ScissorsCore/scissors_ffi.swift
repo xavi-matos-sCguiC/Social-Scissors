@@ -2565,7 +2565,9 @@ public struct TaskView: Equatable, Hashable {
      * "user". A pending delete or combine held until the steps that protect
      * the contacts succeed: "waiting_for_backup", "waiting_for_combine", or
      * "backup_failed" / "combine_failed" when that step ended without
-     * succeeding (it then never runs). `None` otherwise.
+     * succeeding, "missing_backup" when no backup of its decision lists its
+     * contacts, "missing_combine" for a combine's copy delete with no
+     * combine (in these four it never runs). `None` otherwise.
      */
     public var waitReason: String?
 
@@ -2589,7 +2591,9 @@ public struct TaskView: Equatable, Hashable {
          * "user". A pending delete or combine held until the steps that protect
          * the contacts succeed: "waiting_for_backup", "waiting_for_combine", or
          * "backup_failed" / "combine_failed" when that step ended without
-         * succeeding (it then never runs). `None` otherwise.
+         * succeeding, "missing_backup" when no backup of its decision lists its
+         * contacts, "missing_combine" for a combine's copy delete with no
+         * combine (in these four it never runs). `None` otherwise.
          */waitReason: String?) {
         self.id = id
         self.kind = kind

@@ -50,6 +50,11 @@ pub enum Hold {
     WaitingForCombine,
     /// The combine ended without succeeding: this copy delete never runs.
     CombineFailed,
+    /// No backup of the same decision lists this task's contacts: nothing
+    /// protects them, so this never runs.
+    MissingBackup,
+    /// A combine's copy delete whose decision has no combine: this never runs.
+    MissingCombine,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -208,6 +213,23 @@ impl Queue {
         if backup.is_some() {
             return backup;
         }
+        // Fail closed: every contact this task deletes or rewrites must be
+        // listed by a backup of the same decision that succeeded.
+        let records: &[RecordId] = match &t.kind {
+            TaskKind::DeleteContact { record, .. } => std::slice::from_ref(record),
+            TaskKind::CombineContacts { records, .. } => records,
+            _ => &[],
+        };
+        let backed_up = |r: &RecordId| {
+            self.tasks.iter().any(|b| {
+                b.decision == t.decision
+                    && self.succeeded.contains(&b.id)
+                    && matches!(&b.kind, TaskKind::Backup { records } if records.contains(r))
+            })
+        };
+        if !records.iter().all(backed_up) {
+            return Some(Hold::MissingBackup);
+        }
         if matches!(
             t.kind,
             TaskKind::DeleteContact {
@@ -215,6 +237,14 @@ impl Queue {
                 ..
             }
         ) {
+            let combined = self.tasks.iter().any(|c| {
+                c.decision == t.decision
+                    && matches!(c.kind, TaskKind::CombineContacts { .. })
+                    && !self.compensations.contains(&c.id)
+            });
+            if !combined {
+                return Some(Hold::MissingCombine);
+            }
             return self.step_hold(
                 t,
                 |k| matches!(k, TaskKind::CombineContacts { .. }),
@@ -727,46 +757,70 @@ mod tests {
         q.enqueue(ts);
         q
     }
+    /// Appends a backup of `records` that already succeeded, so the
+    /// fixture's deletes and combines are released (as after a real cut).
+    fn backed_up(mut q: Queue, records: &[&str]) -> Queue {
+        let mut b = mk(
+            99,
+            TaskKind::Backup {
+                records: records.iter().map(|r| rid(r)).collect(),
+            },
+            TaskMode::Background,
+        );
+        b.state = TaskState::Done;
+        q.succeeded.insert(b.id.clone());
+        q.tasks.push(b);
+        q
+    }
     /// 1 Background delete plus 3 NeedsUser link-outs, in that order.
     fn queue_with_dana_cut() -> Queue {
-        queue_of(vec![
-            mk(
+        backed_up(
+            queue_of(vec![
+                mk(
+                    0,
+                    TaskKind::DeleteContact {
+                        record: rid("r0"),
+                        combine_copy: false,
+                    },
+                    TaskMode::Background,
+                ),
+                link_out(1, Network::Instagram),
+                link_out(2, Network::X),
+                link_out(3, Network::LinkedIn),
+            ]),
+            &["r0"],
+        )
+    }
+    fn one_delete() -> Queue {
+        backed_up(
+            queue_of(vec![mk(
                 0,
                 TaskKind::DeleteContact {
                     record: rid("r0"),
                     combine_copy: false,
                 },
                 TaskMode::Background,
-            ),
-            link_out(1, Network::Instagram),
-            link_out(2, Network::X),
-            link_out(3, Network::LinkedIn),
-        ])
-    }
-    fn one_delete() -> Queue {
-        queue_of(vec![mk(
-            0,
-            TaskKind::DeleteContact {
-                record: rid("r0"),
-                combine_copy: false,
-            },
-            TaskMode::Background,
-        )])
+            )]),
+            &["r0"],
+        )
     }
     fn one_task() -> Queue {
-        queue_of(vec![mk(
-            0,
-            TaskKind::CombineContacts {
-                into: AccountRef {
-                    id: "acct".into(),
-                    display: "Acct".into(),
-                    read_only: false,
-                    also_in: String::new(),
+        backed_up(
+            queue_of(vec![mk(
+                0,
+                TaskKind::CombineContacts {
+                    into: AccountRef {
+                        id: "acct".into(),
+                        display: "Acct".into(),
+                        read_only: false,
+                        also_in: String::new(),
+                    },
+                    records: vec![rid("r0")],
                 },
-                records: vec![rid("r0")],
-            },
-            TaskMode::Background,
-        )])
+                TaskMode::Background,
+            )]),
+            &["r0"],
+        )
     }
     fn one_api_report() -> Queue {
         queue_of(vec![mk(
@@ -961,7 +1015,8 @@ mod tests {
                 ..
             }
         ) && t.mode == TaskMode::NeedsUser));
-        assert_eq!(q.tasks().len(), 5);
+        // The fixture's five tasks (with its backup) plus the refollow.
+        assert_eq!(q.tasks().len(), 6);
     }
     #[test]
     fn retry_after_rate_limit_claims_with_next_attempt() {
@@ -1171,6 +1226,48 @@ mod tests {
         ])
     }
 
+    /// A delete or combine with no backup of its own decision listing its
+    /// records never runs: the gate fails closed (final review item 6).
+    #[test]
+    fn a_delete_without_any_backup_is_held() {
+        let mut q = queue_of(vec![delete(0, "r0", false)]);
+        let id = first(&q);
+        assert_eq!(q.hold(&q.tasks[0]), Some(Hold::MissingBackup));
+        assert!(q.start_processing(&dev()).background.is_empty());
+        assert_eq!(
+            q.claim_and_check(&id, &dev(), &Always(Precondition::Ok))
+                .unwrap(),
+            ClaimOutcome::WaitingForBackup
+        );
+        assert_eq!(state(&q, &id), TaskState::Pending);
+    }
+    #[test]
+    fn a_combine_without_any_backup_is_held() {
+        let mut q = combine_rosa();
+        q.tasks.remove(0);
+        assert_eq!(q.hold(&q.tasks[0]), Some(Hold::MissingBackup));
+        assert_eq!(q.hold(&q.tasks[1]), Some(Hold::MissingBackup));
+    }
+    #[test]
+    fn a_backup_that_does_not_list_the_record_does_not_release_it() {
+        let mut q = queue_of(vec![backup(0, &["r9"]), delete(1, "r0", false)]);
+        let ids = all_ids(&q);
+        succeed(&mut q, &ids[0]);
+        assert_eq!(q.hold(&q.tasks[1]), Some(Hold::MissingBackup));
+        assert!(q.start_processing(&dev()).background.is_empty());
+    }
+    #[test]
+    fn a_copy_delete_without_a_combine_is_held() {
+        let mut q = queue_of(vec![backup(0, &["r0", "r1"]), delete(1, "r1", true)]);
+        let ids = all_ids(&q);
+        succeed(&mut q, &ids[0]);
+        assert_eq!(q.hold(&q.tasks[1]), Some(Hold::MissingCombine));
+        assert_eq!(
+            q.claim_and_check(&ids[1], &dev(), &Always(Precondition::Ok))
+                .unwrap(),
+            ClaimOutcome::WaitingForBackup
+        );
+    }
     #[test]
     fn delete_waits_for_its_backup() {
         let mut q = backup_then_delete();

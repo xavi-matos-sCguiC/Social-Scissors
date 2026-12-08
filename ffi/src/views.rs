@@ -593,7 +593,9 @@ pub struct TaskView {
     /// "user". A pending delete or combine held until the steps that protect
     /// the contacts succeed: "waiting_for_backup", "waiting_for_combine", or
     /// "backup_failed" / "combine_failed" when that step ended without
-    /// succeeding (it then never runs). `None` otherwise.
+    /// succeeding, "missing_backup" when no backup of its decision lists its
+    /// contacts, "missing_combine" for a combine's copy delete with no
+    /// combine (in these four it never runs). `None` otherwise.
     pub wait_reason: Option<String>,
 }
 
@@ -734,6 +736,8 @@ pub(crate) fn hold_name(h: Hold) -> &'static str {
         Hold::BackupFailed => "backup_failed",
         Hold::WaitingForCombine => "waiting_for_combine",
         Hold::CombineFailed => "combine_failed",
+        Hold::MissingBackup => "missing_backup",
+        Hold::MissingCombine => "missing_combine",
     }
 }
 
@@ -1507,6 +1511,8 @@ mod tests {
             (Hold::BackupFailed, "backup_failed"),
             (Hold::WaitingForCombine, "waiting_for_combine"),
             (Hold::CombineFailed, "combine_failed"),
+            (Hold::MissingBackup, "missing_backup"),
+            (Hold::MissingCombine, "missing_combine"),
         ];
         for (hold, key) in table {
             assert_eq!(hold_name(hold), key);
