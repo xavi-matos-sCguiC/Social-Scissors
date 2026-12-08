@@ -1939,3 +1939,18 @@ fn a_joined_group_spanning_two_nodes_on_a_later_read_merges_them() {
     assert_eq!(s.graph().node_of(&a.id), s.graph().node_of(&b.id));
     assert!(s.snapshot().generation > generation);
 }
+
+/// The deck shows the frequency question up front on exactly the cards
+/// `decide` would answer with `NeedsAnswerFirst`.
+#[test]
+fn needs_answer_matches_what_decide_asks_for() {
+    let mut s = demo_session();
+    let u = unclear_card(&mut s);
+    assert!(s.needs_answer(&u, now()));
+    let fresh = fresh_card(&mut s);
+    assert!(!s.needs_answer(&fresh, now()));
+    s.decide(&u, answer(FrequencyAnswer::FewTimesAYear), now())
+        .unwrap();
+    // Still unclear, but answered: no longer asked.
+    assert!(!s.needs_answer(&u, now()));
+}

@@ -24,6 +24,15 @@ fn source_name(s: &Source) -> &'static str {
     }
 }
 
+/// Where a record lives, as a person's row on a card shows it:
+/// "Contacts \u{b7} iCloud" for an address-book contact, the network's name otherwise.
+pub fn source_label(s: &Source) -> String {
+    match s {
+        Source::Contacts(a) => format!("Contacts \u{b7} {}", a.display),
+        Source::Network(n) => n.display().to_string(),
+    }
+}
+
 /// The network a node lives in: its first non-Contacts record, else "Contacts".
 fn node_network(g: &Graph, n: &NodeId) -> &'static str {
     g.records_of(n)
@@ -160,6 +169,17 @@ mod tests {
         (&l.left, &l.right, &l.up, &l.down, &l.down_sub)
     }
 
+    #[test]
+    fn source_labels() {
+        assert_eq!(
+            source_label(&Source::Contacts(acct())),
+            "Contacts \u{b7} Phone"
+        );
+        assert_eq!(
+            source_label(&Source::Network(Network::LinkedIn)),
+            "LinkedIn"
+        );
+    }
     #[test]
     fn person_labels() {
         let mut g = Graph::default();

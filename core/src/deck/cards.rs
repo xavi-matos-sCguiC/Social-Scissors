@@ -94,8 +94,9 @@ fn verification_identity(kind: &VerificationKind) -> (&'static str, String) {
     }
 }
 
-/// Persisted in verification keys: never change these strings.
-fn network_key(n: Network) -> &'static str {
+/// Persisted in verification keys and used as the network's stable name
+/// across the FFI: never change these strings.
+pub fn network_key(n: Network) -> &'static str {
     match n {
         Network::Telegram => "telegram",
         Network::Bluesky => "bluesky",
@@ -110,6 +111,25 @@ fn network_key(n: Network) -> &'static str {
         Network::Snapchat => "snapchat",
         Network::WhatsApp => "whatsapp",
     }
+}
+
+/// The network a [`network_key`] names; `None` for any other string.
+pub fn network_from_key(key: &str) -> Option<Network> {
+    Some(match key {
+        "telegram" => Network::Telegram,
+        "bluesky" => Network::Bluesky,
+        "mastodon" => Network::Mastodon,
+        "discord" => Network::Discord,
+        "x" => Network::X,
+        "linkedin" => Network::LinkedIn,
+        "reddit" => Network::Reddit,
+        "tiktok" => Network::TikTok,
+        "facebook" => Network::Facebook,
+        "instagram" => Network::Instagram,
+        "snapchat" => Network::Snapchat,
+        "whatsapp" => Network::WhatsApp,
+        _ => return None,
+    })
 }
 
 /// True when two verification cards report the same situation for the same
@@ -408,6 +428,47 @@ pub(crate) mod tests {
             vref(&m),
             "f14bb4f211d8e5055e38a37f4ca0317699770a73c9f03b2d0ba09497ecfe0fd6"
         );
+    }
+    /// Ruling R4: every network key parses back to its network; an unknown key is none.
+    #[test]
+    fn network_key_round_trips_over_all_variants() {
+        // Exhaustive: a new variant fails to compile here until it is listed.
+        fn listed(n: Network) -> bool {
+            match n {
+                Network::Telegram
+                | Network::Bluesky
+                | Network::Mastodon
+                | Network::Discord
+                | Network::X
+                | Network::LinkedIn
+                | Network::Reddit
+                | Network::TikTok
+                | Network::Facebook
+                | Network::Instagram
+                | Network::Snapchat
+                | Network::WhatsApp => true,
+            }
+        }
+        let all = [
+            Network::Telegram,
+            Network::Bluesky,
+            Network::Mastodon,
+            Network::Discord,
+            Network::X,
+            Network::LinkedIn,
+            Network::Reddit,
+            Network::TikTok,
+            Network::Facebook,
+            Network::Instagram,
+            Network::Snapchat,
+            Network::WhatsApp,
+        ];
+        for n in all {
+            assert!(listed(n));
+            assert_eq!(network_from_key(network_key(n)), Some(n), "{n:?}");
+        }
+        assert_eq!(network_from_key("X"), None);
+        assert_eq!(network_from_key("myspace"), None);
     }
     #[test]
     fn network_keys_are_distinct() {

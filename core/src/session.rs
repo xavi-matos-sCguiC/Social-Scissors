@@ -505,6 +505,19 @@ impl<S: LogStore> Session<S> {
         labels(c, &self.graph)
     }
 
+    /// True when a Keep or Cut on this card would first need a frequency
+    /// answer: an unclear person with no live answer. The kind comes from
+    /// the graph now, not from the card the caller holds.
+    pub fn needs_answer(&self, c: &Card, now: Timestamp) -> bool {
+        match c {
+            Card::Node { node, .. } => {
+                classify_node(&self.graph, node, now) == CardKind::Unclear
+                    && !self.has_live_answer(node, now)
+            }
+            _ => false,
+        }
+    }
+
     fn has_live_answer(&self, n: &NodeId, now: Timestamp) -> bool {
         self.graph
             .node(n)
@@ -786,15 +799,9 @@ impl<S: LogStore> Session<S> {
         self.validate(c, &a)
             .map_err(SessionError::InvalidDecision)?;
 
-        // 1. An unclear node needs a frequency answer before a Keep or Cut. The
-        //    kind comes from the graph now, not from the card the caller holds.
-        if let Card::Node { node, .. } = c {
-            if classify_node(&self.graph, node, now) == CardKind::Unclear
-                && !self.has_live_answer(node, now)
-                && !matches!(a, Action::Later | Action::Answer(_))
-            {
-                return Ok(DecideOutcome::NeedsAnswerFirst);
-            }
+        // 1. An unclear node needs a frequency answer before a Keep or Cut.
+        if self.needs_answer(c, now) && !matches!(a, Action::Later | Action::Answer(_)) {
+            return Ok(DecideOutcome::NeedsAnswerFirst);
         }
 
         // 2. Swipes that look like mistakes ask first; nothing is written.
