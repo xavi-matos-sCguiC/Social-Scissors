@@ -454,6 +454,18 @@ impl<S: LogStore> Session<S> {
                 }
             }
         }
+        // Open verification cards hold their records out of node cards.
+        for c in &fresh {
+            if let Card::Verification { records, .. } = c {
+                for r in records {
+                    if let Some(n) = self.graph.node_of(r) {
+                        if let Some(node) = self.graph.node(n) {
+                            held_records.insert(n.clone(), node.records.clone());
+                        }
+                    }
+                }
+            }
+        }
         CardPool {
             cards: fresh,
             held_records,

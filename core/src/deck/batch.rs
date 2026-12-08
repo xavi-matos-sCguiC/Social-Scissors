@@ -103,6 +103,16 @@ pub fn compose_batch(
         .iter()
         .flat_map(|(_, c)| merge_records(pool, c))
         .collect();
+    // A person with an open verification card shows only on that card.
+    let verifying: BTreeSet<RecordId> = pool
+        .cards
+        .iter()
+        .filter_map(|c| match c {
+            Card::Verification { records, .. } => Some(records.iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
     let mut used: BTreeSet<RecordId> = BTreeSet::new();
     let mut kept_merges: BTreeSet<CardRef> = BTreeSet::new();
     for (r, c) in &merges {
@@ -117,9 +127,9 @@ pub fn compose_batch(
     for c in &pool.cards {
         let r = card_ref(c);
         let ok = match c {
-            Card::Node { node, .. } => {
-                !records_of_node(pool, node).iter().any(|x| held.contains(x))
-            }
+            Card::Node { node, .. } => !records_of_node(pool, node)
+                .iter()
+                .any(|x| held.contains(x) || verifying.contains(x)),
             Card::Merge(_) => kept_merges.contains(&r),
             Card::Verification { records, .. } => !records.iter().any(|x| held.contains(x)),
         };

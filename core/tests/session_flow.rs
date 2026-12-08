@@ -1743,3 +1743,129 @@ fn review_one_by_one_handles_a_very_large_mass_card() {
     s.undo_last(now()).unwrap();
     assert_eq!(verification_cards(&s), vec![mass]);
 }
+
+// ---- Task 7: one card per person while a verification is open ----
+
+fn batches_over_seeds(
+    s: &scissors_core::Session<MemoryLogStore>,
+    seeds: std::ops::Range<u64>,
+) -> Vec<Vec<Card>> {
+    use scissors_core::deck::batch::{compose_batch, CalibrationHistory};
+    seeds
+        .map(|seed| {
+            compose_batch(
+                &s.pool(now()),
+                &mut CalibrationHistory::default(),
+                &mut ChaCha8Rng::seed_from_u64(seed),
+                now(),
+            )
+            .cards
+        })
+        .collect()
+}
+
+fn is_node_of(c: &Card, node: &scissors_core::model::NodeId) -> bool {
+    matches!(c, Card::Node { node: n, .. } if n == node)
+}
+
+fn is_verification(c: &Card) -> bool {
+    matches!(c, Card::Verification { .. })
+}
+
+fn reappeared(rec: &str) -> Card {
+    Card::Verification {
+        kind: VerificationKind::Reappeared,
+        records: vec![RecordId(rec.into())],
+        at: now(),
+    }
+}
+
+#[test]
+fn reappeared_record_is_not_also_a_node_card() {
+    let mut s = demo_session();
+    let maya = node_named(&s, "Maya Chen");
+    s.absorb(cards_only(vec![reappeared("contacts:maya")]))
+        .unwrap();
+    let batches = batches_over_seeds(&s, 0..50);
+    assert!(batches.iter().any(|b| b.iter().any(is_verification)));
+    assert!(batches.iter().any(|b| !b.is_empty()));
+    for b in &batches {
+        assert!(!b.iter().any(|c| is_node_of(c, &maya)));
+    }
+}
+
+#[test]
+fn node_with_open_disappeared_card_is_held() {
+    let mut s = demo_session();
+    let maya = node_named(&s, "Maya Chen");
+    s.absorb(cards_only(vec![disappeared("contacts:maya", now())]))
+        .unwrap();
+    let batches = batches_over_seeds(&s, 0..50);
+    assert!(batches.iter().any(|b| b.iter().any(is_verification)));
+    for b in &batches {
+        assert!(!b.iter().any(|c| is_node_of(c, &maya)));
+    }
+    // A reconciliation-added record with a Reappeared card is held the same way.
+    assert!(s.pool(now()).held_records.contains_key(&maya));
+}
+
+#[test]
+fn open_mass_card_holds_all_its_records() {
+    let mut s = demo_session();
+    let recs = ["contacts:maya", "contacts:greg", "contacts:sam"];
+    let mass = Card::Verification {
+        kind: VerificationKind::MassDisappearance {
+            source: scissors_core::model::Source::Contacts(phone_account()),
+            count: 25,
+        },
+        records: recs.iter().map(|r| RecordId((*r).into())).collect(),
+        at: now(),
+    };
+    s.absorb(cards_only(vec![mass])).unwrap();
+    let held: Vec<_> = ["Maya Chen", "Greg Hollis", "Sam Ortiz"]
+        .iter()
+        .map(|n| node_named(&s, n))
+        .collect();
+    for b in &batches_over_seeds(&s, 0..50) {
+        assert!(!b.iter().any(|c| held.iter().any(|n| is_node_of(c, n))));
+    }
+}
+
+#[test]
+fn expanded_mass_children_hold_their_records() {
+    let mut s = demo_session();
+    let mass = Card::Verification {
+        kind: VerificationKind::MassDisappearance {
+            source: scissors_core::model::Source::Contacts(phone_account()),
+            count: 2,
+        },
+        records: vec![
+            RecordId("contacts:maya".into()),
+            RecordId("contacts:greg".into()),
+        ],
+        at: now(),
+    };
+    s.absorb(cards_only(vec![mass.clone()])).unwrap();
+    s.decide(&mass, Action::ReviewIndividually, now()).unwrap();
+    let held = [node_named(&s, "Maya Chen"), node_named(&s, "Greg Hollis")];
+    let batches = batches_over_seeds(&s, 0..50);
+    assert!(batches.iter().any(|b| b.iter().any(is_verification)));
+    for b in &batches {
+        assert!(!b.iter().any(|c| held.iter().any(|n| is_node_of(c, n))));
+    }
+}
+
+#[test]
+fn held_node_returns_after_the_verification_is_decided() {
+    let mut s = demo_session();
+    let maya = node_named(&s, "Maya Chen");
+    let v = disappeared("contacts:maya", now());
+    s.absorb(cards_only(vec![v.clone()])).unwrap();
+    assert!(!batches_over_seeds(&s, 0..50)
+        .iter()
+        .any(|b| b.iter().any(|c| is_node_of(c, &maya))));
+    s.decide(&v, Action::Restore, now()).unwrap();
+    assert!(batches_over_seeds(&s, 0..50)
+        .iter()
+        .any(|b| b.iter().any(|c| is_node_of(c, &maya))));
+}
