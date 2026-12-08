@@ -1869,3 +1869,27 @@ fn held_node_returns_after_the_verification_is_decided() {
         .iter()
         .any(|b| b.iter().any(|c| is_node_of(c, &maya))));
 }
+
+#[test]
+fn explicit_joined_groups_merge_into_one_person() {
+    let mut s = demo_session();
+    let a = new_contact("contacts:joined-a", "Jo Linked");
+    let b = new_contact("contacts:joined-b", "Joanna Linked");
+    let (ida, idb) = (a.id.clone(), b.id.clone());
+    let mut fresh = phone_contacts(&s, &[]);
+    fresh.extend([a, b]);
+    s.reconcile_source_joined(
+        &phone_source(),
+        fresh,
+        ReadScope::Full,
+        now(),
+        vec![vec![
+            ida.clone(),
+            idb.clone(),
+            RecordId("contacts:unknown".into()),
+        ]],
+    )
+    .unwrap();
+    assert_eq!(s.graph().node_of(&ida), s.graph().node_of(&idb));
+    assert!(s.graph().node_of(&ida).is_some());
+}

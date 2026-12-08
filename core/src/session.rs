@@ -356,6 +356,21 @@ impl<S: LogStore> Session<S> {
         scope: ReadScope,
         now: Timestamp,
     ) -> Result<SourceSummary, SessionError> {
+        self.reconcile_source_joined(source, fresh, scope, now, Vec::new())
+    }
+
+    /// Like [`Session::reconcile_source`], plus groups of record ids the OS
+    /// already unifies into one contact (iOS linked contacts). Each group
+    /// becomes one person, as Android aggregates do; ids not in the graph
+    /// are ignored.
+    pub fn reconcile_source_joined(
+        &mut self,
+        source: &Source,
+        fresh: Vec<Record>,
+        scope: ReadScope,
+        now: Timestamp,
+        joined: Vec<Vec<RecordId>>,
+    ) -> Result<SourceSummary, SessionError> {
         let known: Vec<&Record> = self
             .graph
             .all_records()
@@ -384,7 +399,9 @@ impl<S: LogStore> Session<S> {
             }
         };
         let pending_cut = |r: &RecordId| self.has_pending_cut(r);
-        let rec = integrity::reconcile(source, &known, &fresh, &decided, &pending_cut, now);
+        let mut rec = integrity::reconcile(source, &known, &fresh, &decided, &pending_cut, now);
+        rec.os_joined
+            .extend(joined.into_iter().filter(|g| g.len() >= 2));
         let summary = SourceSummary {
             added: rec.added.len(),
             updated: rec.updated.len(),
