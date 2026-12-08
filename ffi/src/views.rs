@@ -20,7 +20,9 @@ use scissors_core::signals::bots::{assess_bot, bot_reason_text};
 use scissors_core::signals::duplicates::evidence_text;
 use scissors_core::signals::freshness::{familiar_reason_text, freshness, Freshness};
 use scissors_core::tasks::queue::{ClaimOutcome, Precondition, PreconditionCheck, ProcessingPlan};
-use scissors_core::tasks::{task_label, Task, TaskError, TaskId, TaskKind, TaskMode, TaskState};
+use scissors_core::tasks::{
+    task_label, Task, TaskError, TaskId, TaskKind, TaskMode, TaskState, WaitReason,
+};
 use scissors_core::time::Timestamp;
 use scissors_core::{DecideOutcome, Session};
 
@@ -584,6 +586,10 @@ pub struct TaskView {
     pub state: String,
     /// Why a task couldn't finish; `None` in every other state.
     pub detail: Option<String>,
+    /// While the state is "waiting", what it waits for, as a stable
+    /// lowercase key: "connection", "sync", "permission", "sign_in",
+    /// "device" or "user". `None` in every other state.
+    pub wait_reason: Option<String>,
 }
 
 /// 1:1 with the core `TaskError`; networks are `network_key` strings.
@@ -614,6 +620,9 @@ pub enum ClaimView {
     AlreadyDone,
     StoppedForVerification,
     Undone,
+    /// A delete or combine whose backup is not done yet; nothing changed.
+    /// It is offered again in the plan once the backup is done.
+    WaitingForBackup,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -643,6 +652,7 @@ impl From<ClaimOutcome> for ClaimView {
             ClaimOutcome::AlreadyDone => ClaimView::AlreadyDone,
             ClaimOutcome::StoppedForVerification => ClaimView::StoppedForVerification,
             ClaimOutcome::Undone => ClaimView::Undone,
+            ClaimOutcome::WaitingForBackup => ClaimView::WaitingForBackup,
         }
     }
 }
@@ -696,6 +706,18 @@ pub(crate) fn state_name(s: &TaskState) -> &'static str {
         TaskState::Skipped => "skipped",
         TaskState::SentUnconfirmed => "sent_unconfirmed",
         TaskState::RecheckAfterUndo => "recheck_after_undo",
+    }
+}
+
+/// The app switches on these strings: never rename them.
+pub(crate) fn wait_reason_name(r: &WaitReason) -> &'static str {
+    match r {
+        WaitReason::Connection => "connection",
+        WaitReason::Sync => "sync",
+        WaitReason::Permission => "permission",
+        WaitReason::SignIn(_) => "sign_in",
+        WaitReason::Device(_) => "device",
+        WaitReason::User => "user",
     }
 }
 
@@ -780,6 +802,10 @@ pub(crate) fn task_view(t: &Task, g: &Graph) -> TaskView {
         state: state_name(&t.state).into(),
         detail: match &t.state {
             TaskState::CouldntFinish { reason } => Some(reason.clone()),
+            _ => None,
+        },
+        wait_reason: match &t.state {
+            TaskState::Waiting(r) => Some(wait_reason_name(r).into()),
             _ => None,
         },
     }
@@ -1362,6 +1388,7 @@ mod tests {
                 ClaimView::StoppedForVerification,
             ),
             (ClaimOutcome::Undone, ClaimView::Undone),
+            (ClaimOutcome::WaitingForBackup, ClaimView::WaitingForBackup),
         ];
         for (core, view) in claims {
             assert_eq!(ClaimView::from(core), view);
@@ -1404,6 +1431,48 @@ mod tests {
         ];
         for (state, name) in table {
             assert_eq!(state_name(&state), name);
+        }
+    }
+
+    #[test]
+    fn wait_reason_keys_are_stable() {
+        use scissors_core::tasks::WaitReason;
+        let table = [
+            (WaitReason::Connection, "connection"),
+            (WaitReason::Sync, "sync"),
+            (WaitReason::Permission, "permission"),
+            (WaitReason::SignIn(Network::Mastodon), "sign_in"),
+            (WaitReason::Device("ipad".into()), "device"),
+            (WaitReason::User, "user"),
+        ];
+        for (reason, key) in table {
+            assert_eq!(wait_reason_name(&reason), key);
+        }
+    }
+
+    #[test]
+    fn task_view_has_a_wait_reason_only_while_waiting() {
+        use scissors_core::decisions::DecisionId;
+        use scissors_core::tasks::{TaskMode, WaitReason};
+        let g = Graph::default();
+        let task = |state| Task {
+            id: TaskId("t".into()),
+            decision: DecisionId("d".into()),
+            kind: TaskKind::Backup {
+                records: vec![RecordId("contacts:a".into())],
+            },
+            mode: TaskMode::Background,
+            state,
+        };
+        let waiting = task_view(&task(TaskState::Waiting(WaitReason::Permission)), &g);
+        assert_eq!(waiting.state, "waiting");
+        assert_eq!(waiting.wait_reason.as_deref(), Some("permission"));
+        for state in [
+            TaskState::Pending,
+            TaskState::Done,
+            TaskState::CouldntFinish { reason: "x".into() },
+        ] {
+            assert_eq!(task_view(&task(state), &g).wait_reason, None);
         }
     }
 

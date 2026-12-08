@@ -22,35 +22,64 @@ def cut_first(session, log=None):
     return card
 
 
+def backed_up_delete(session):
+    """Runs the cut's backup to success (a delete never runs before it) and
+    returns the delete, now offered by the plan."""
+    backup = next(t for t in session.tasks() if t.kind.is_backup())
+    delete = next(t for t in session.tasks() if t.kind.is_delete_contact())
+    session.start_processing()
+    assert session.claim(backup.id, PreconditionView.OK) == ClaimView.RUN
+    session.task_succeeded(backup.id)
+    assert delete.id in session.start_processing().background
+    return delete
+
+
 def state_of(session, task_id):
     return next(t for t in session.tasks() if t.id == task_id).state
 
 
 class QueueTests(unittest.TestCase):
     def test_cut_contact_runs_backup_then_delete(self):
-        # The core queues no Backup task for a plain cut (only a combine
-        # does), so the cut is one delete; see the report.
         session = seeded(1)
         cut_first(session)
-        # The frequency answer queued a SaveAnswer task; the cut, the delete.
+        # The frequency answer queued a SaveAnswer task; the cut, a backup
+        # of the contact and its delete.
         tasks = session.tasks()
-        self.assertEqual(session.pending_count(), 2)
+        self.assertEqual(session.pending_count(), 3)
         save = next(t for t in tasks if t.kind.is_other())
         self.assertEqual(save.kind.label, "Save how often you contact them")
         self.assertEqual(save.label, save.kind.label)
+        backup = next(t for t in tasks if t.kind.is_backup())
+        self.assertEqual(backup.kind.record_ids, ["contacts:id-0"])
+        self.assertEqual(backup.label, "Back up 1 original")
+        self.assertFalse(backup.needs_user)
         delete = next(t for t in tasks if t.kind.is_delete_contact())
-        self.assertTrue(delete.kind.is_delete_contact())
         self.assertEqual(delete.label, "Delete from Contacts")
         self.assertEqual(delete.kind.record_id, "contacts:id-0")
         self.assertFalse(delete.kind.combine_copy)
         self.assertFalse(delete.needs_user)
         self.assertEqual(delete.state, "pending")
         self.assertIsNone(delete.detail)
+        self.assertIsNone(delete.wait_reason)
+
+        # The delete is not offered until its backup is done.
+        plan = session.start_processing()
+        self.assertEqual(set(plan.background), {save.id, backup.id})
+        self.assertEqual(plan.user_steps, [])
+        self.assertEqual(plan.recheck, [])
+        self.assertEqual(
+            session.claim(delete.id, PreconditionView.OK),
+            ClaimView.WAITING_FOR_BACKUP,
+        )
+        self.assertEqual(state_of(session, delete.id), "pending")
+
+        self.assertEqual(session.claim(backup.id, PreconditionView.OK), ClaimView.RUN)
+        self.assertNotIn(delete.id, session.start_processing().background)
+        session.task_succeeded(backup.id)
+        self.assertEqual(state_of(session, backup.id), "done")
 
         plan = session.start_processing()
         self.assertEqual(set(plan.background), {save.id, delete.id})
-        self.assertEqual(plan.user_steps, [])
-        self.assertEqual(plan.recheck, [])
         self.assertEqual(session.claim(delete.id, PreconditionView.OK), ClaimView.RUN)
         self.assertEqual(state_of(session, delete.id), "running")
         session.task_succeeded(delete.id)
@@ -60,11 +89,28 @@ class QueueTests(unittest.TestCase):
         session.task_succeeded(save.id)
         self.assertEqual(session.pending_count(), 0)
 
+    def test_failed_backup_keeps_the_delete_from_running(self):
+        session = seeded(1)
+        cut_first(session)
+        backup = next(t for t in session.tasks() if t.kind.is_backup())
+        delete = next(t for t in session.tasks() if t.kind.is_delete_contact())
+        session.start_processing()
+        session.claim(backup.id, PreconditionView.OK)
+        session.task_failed(backup.id, TaskErrorInput.PERMISSION_DENIED(), NOW)
+        waiting = next(t for t in session.tasks() if t.id == backup.id)
+        self.assertEqual(waiting.state, "waiting")
+        self.assertEqual(waiting.wait_reason, "permission")
+        self.assertNotIn(delete.id, session.start_processing().background)
+        self.assertEqual(
+            session.claim(delete.id, PreconditionView.OK),
+            ClaimView.WAITING_FOR_BACKUP,
+        )
+        self.assertEqual(state_of(session, delete.id), "pending")
+
     def test_undo_while_running_queues_restore(self):
         session = seeded(1)
         cut_first(session)
-        delete = next(t for t in session.tasks() if t.kind.is_delete_contact())
-        session.start_processing()
+        delete = backed_up_delete(session)
         self.assertEqual(session.claim(delete.id, PreconditionView.OK), ClaimView.RUN)
         session.undo_last(NOW)
         session.task_succeeded(delete.id)
@@ -91,7 +137,7 @@ class QueueTests(unittest.TestCase):
         first = next(t for t in session.tasks() if t.kind.is_delete_contact())
         with self.assertRaises(FfiError.WrongTaskState):
             session.task_succeeded(first.id)  # not running
-        session.start_processing()
+        backed_up_delete(session)
         session.claim(first.id, PreconditionView.OK)
         with self.assertRaises(FfiError.WrongTaskState):
             session.claim(first.id, PreconditionView.OK)  # already running
@@ -99,8 +145,7 @@ class QueueTests(unittest.TestCase):
     def test_precondition_changed_stops_for_verification(self):
         session = seeded(1)
         cut_first(session)
-        delete = next(t for t in session.tasks() if t.kind.is_delete_contact())
-        session.start_processing()
+        delete = backed_up_delete(session)
         self.assertEqual(
             session.claim(delete.id, PreconditionView.CHANGED),
             ClaimView.STOPPED_FOR_VERIFICATION,
@@ -110,8 +155,7 @@ class QueueTests(unittest.TestCase):
     def test_failure_retries_and_due_retries(self):
         session = seeded(1)
         cut_first(session)
-        delete = next(t for t in session.tasks() if t.kind.is_delete_contact())
-        session.start_processing()
+        delete = backed_up_delete(session)
         session.claim(delete.id, PreconditionView.OK)
         session.task_failed(delete.id, TaskErrorInput.TRANSIENT(), NOW)
         self.assertEqual(state_of(session, delete.id), "retry_at")
@@ -124,8 +168,7 @@ class QueueTests(unittest.TestCase):
     def test_forbidden_couldnt_finish_has_detail(self):
         session = seeded(1)
         cut_first(session)
-        delete = next(t for t in session.tasks() if t.kind.is_delete_contact())
-        session.start_processing()
+        delete = backed_up_delete(session)
         session.claim(delete.id, PreconditionView.OK)
         session.task_failed(delete.id, TaskErrorInput.FORBIDDEN(network="mastodon"), NOW)
         t = next(t for t in session.tasks() if t.id == delete.id)
@@ -135,8 +178,7 @@ class QueueTests(unittest.TestCase):
     def test_unknown_network_is_an_invalid_decision(self):
         session = seeded(1)
         cut_first(session)
-        delete = next(t for t in session.tasks() if t.kind.is_delete_contact())
-        session.start_processing()
+        delete = backed_up_delete(session)
         session.claim(delete.id, PreconditionView.OK)
         with self.assertRaises(FfiError.InvalidDecision):
             session.task_failed(
@@ -147,7 +189,7 @@ class QueueTests(unittest.TestCase):
         snapshots = MemorySnapshots()
         session = seeded(1, snapshots=snapshots)
         cut_first(session)
-        first = next(t for t in session.tasks() if t.kind.is_delete_contact())
+        first = backed_up_delete(session)
         steps = [
             session.start_processing,
             lambda: session.claim(first.id, PreconditionView.OK),
@@ -162,8 +204,7 @@ class QueueTests(unittest.TestCase):
         log, snapshots = MemoryLog(), MemorySnapshots()
         session = seeded(1, log, snapshots)
         cut_first(session)
-        delete = next(t for t in session.tasks() if t.kind.is_delete_contact())
-        session.start_processing()
+        delete = backed_up_delete(session)
         session.claim(delete.id, PreconditionView.OK)  # running, then the app dies
         reopened = open_session(log, snapshots)
         self.assertEqual(state_of(reopened, delete.id), "retry_at")
