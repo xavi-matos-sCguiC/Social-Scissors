@@ -991,11 +991,7 @@ impl<S: LogStore> Session<S> {
     /// verification cards wait for the pool, OS-joined records merge into one
     /// node, and verified cuts are finished and removed. Disappeared-but-undecided records stay until Let go.
     pub fn absorb(&mut self, r: Reconciliation) -> Result<(), SessionError> {
-        if !(r.added.is_empty()
-            && r.updated.is_empty()
-            && r.os_joined.is_empty()
-            && r.verified_cuts.is_empty())
-        {
+        if !(r.added.is_empty() && r.updated.is_empty() && r.verified_cuts.is_empty()) {
             self.generation += 1;
         }
         for rec in r.added {
@@ -1070,6 +1066,9 @@ impl<S: LogStore> Session<S> {
                 }
             }
             if nodes.len() >= 2 {
+                // Only a real merge changes the graph; a group already in one
+                // node (every routine re-read) must not block undo.
+                self.generation += 1;
                 // Every node was just looked up, so this should not fail.
                 self.graph.merge(&nodes)?;
             }

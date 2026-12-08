@@ -1893,3 +1893,49 @@ fn explicit_joined_groups_merge_into_one_person() {
     assert_eq!(s.graph().node_of(&ida), s.graph().node_of(&idb));
     assert!(s.graph().node_of(&ida).is_some());
 }
+
+fn joined_read(
+    s: &mut scissors_core::Session<MemoryLogStore>,
+    extra: &[Record],
+    group: &[&Record],
+) {
+    let mut fresh = phone_contacts(s, &[]);
+    fresh.extend(extra.iter().cloned());
+    s.reconcile_source_joined(
+        &phone_source(),
+        fresh,
+        ReadScope::Full,
+        now(),
+        vec![group.iter().map(|r| r.id.clone()).collect()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn rereading_an_already_joined_group_does_not_block_undo() {
+    let mut s = demo_session();
+    let a = new_contact("contacts:joined-a", "Jo Linked");
+    let b = new_contact("contacts:joined-b", "Joanna Linked");
+    joined_read(&mut s, &[a.clone(), b.clone()], &[&a, &b]);
+    let m = merge_card(&mut s);
+    s.decide(&m, Action::SamePerson(MergeResolution::SoftLink), now())
+        .unwrap();
+    let generation = s.snapshot().generation;
+    // A routine re-read passes the same group again.
+    joined_read(&mut s, &[], &[&a, &b]);
+    assert_eq!(s.snapshot().generation, generation);
+    s.undo_last(now()).unwrap();
+}
+
+#[test]
+fn a_joined_group_spanning_two_nodes_on_a_later_read_merges_them() {
+    let mut s = demo_session();
+    let a = new_contact("contacts:joined-a", "Jo Linked");
+    let b = new_contact("contacts:joined-b", "Joanna Linked");
+    joined_read(&mut s, &[a.clone(), b.clone()], &[]);
+    assert_ne!(s.graph().node_of(&a.id), s.graph().node_of(&b.id));
+    let generation = s.snapshot().generation;
+    joined_read(&mut s, &[], &[&a, &b]);
+    assert_eq!(s.graph().node_of(&a.id), s.graph().node_of(&b.id));
+    assert!(s.snapshot().generation > generation);
+}
