@@ -19,7 +19,9 @@ use scissors_core::model::{
 use scissors_core::signals::bots::{assess_bot, bot_reason_text};
 use scissors_core::signals::duplicates::evidence_text;
 use scissors_core::signals::freshness::{familiar_reason_text, freshness, Freshness};
-use scissors_core::tasks::queue::{ClaimOutcome, Precondition, PreconditionCheck, ProcessingPlan};
+use scissors_core::tasks::queue::{
+    ClaimOutcome, Hold, Precondition, PreconditionCheck, ProcessingPlan,
+};
 use scissors_core::tasks::{
     task_label, Task, TaskError, TaskId, TaskKind, TaskMode, TaskState, WaitReason,
 };
@@ -586,9 +588,12 @@ pub struct TaskView {
     pub state: String,
     /// Why a task couldn't finish; `None` in every other state.
     pub detail: Option<String>,
-    /// While the state is "waiting", what it waits for, as a stable
-    /// lowercase key: "connection", "sync", "permission", "sign_in",
-    /// "device" or "user". `None` in every other state.
+    /// What the task waits for, as a stable lowercase key. In state
+    /// "waiting": "connection", "sync", "permission", "sign_in", "device" or
+    /// "user". A pending delete or combine held until the steps that protect
+    /// the contacts succeed: "waiting_for_backup", "waiting_for_combine", or
+    /// "backup_failed" / "combine_failed" when that step ended without
+    /// succeeding (it then never runs). `None` otherwise.
     pub wait_reason: Option<String>,
 }
 
@@ -620,8 +625,9 @@ pub enum ClaimView {
     AlreadyDone,
     StoppedForVerification,
     Undone,
-    /// A delete or combine whose backup is not done yet; nothing changed.
-    /// It is offered again in the plan once the backup is done.
+    /// A delete or combine held until its backup (and, for a combine's copy
+    /// deletes, the combine) succeeded; nothing changed. The task's
+    /// `wait_reason` says which. It is offered in a later plan once they have.
     WaitingForBackup,
 }
 
@@ -721,6 +727,16 @@ pub(crate) fn wait_reason_name(r: &WaitReason) -> &'static str {
     }
 }
 
+/// The app switches on these strings: never rename them.
+pub(crate) fn hold_name(h: Hold) -> &'static str {
+    match h {
+        Hold::WaitingForBackup => "waiting_for_backup",
+        Hold::BackupFailed => "backup_failed",
+        Hold::WaitingForCombine => "waiting_for_combine",
+        Hold::CombineFailed => "combine_failed",
+    }
+}
+
 pub(crate) fn confidence_name(c: LinkConfidence) -> &'static str {
     match c {
         LinkConfidence::StableId => "stable_id",
@@ -793,7 +809,8 @@ pub(crate) fn task_kind_view(t: &Task, g: &Graph) -> TaskKindView {
     }
 }
 
-pub(crate) fn task_view(t: &Task, g: &Graph) -> TaskView {
+/// `hold` is the queue's `Queue::hold` for the task.
+pub(crate) fn task_view(t: &Task, g: &Graph, hold: Option<Hold>) -> TaskView {
     TaskView {
         id: t.id.0.clone(),
         kind: task_kind_view(t, g),
@@ -806,7 +823,7 @@ pub(crate) fn task_view(t: &Task, g: &Graph) -> TaskView {
         },
         wait_reason: match &t.state {
             TaskState::Waiting(r) => Some(wait_reason_name(r).into()),
-            _ => None,
+            _ => hold.map(|h| hold_name(h).into()),
         },
     }
 }
@@ -840,10 +857,13 @@ impl ScissorsSession {
             return Vec::new();
         };
         let st = &mut *st;
-        let tasks: Vec<Task> = st.session.queue().tasks().to_vec();
+        let queue = st.session.queue();
+        let tasks: Vec<Task> = queue.tasks().to_vec();
+        let holds: Vec<Option<Hold>> = tasks.iter().map(|t| queue.hold(t)).collect();
         tasks
             .iter()
-            .map(|t| task_view(t, st.session.graph()))
+            .zip(holds)
+            .map(|(t, hold)| task_view(t, st.session.graph(), hold))
             .collect()
     }
 
@@ -1464,7 +1484,7 @@ mod tests {
             mode: TaskMode::Background,
             state,
         };
-        let waiting = task_view(&task(TaskState::Waiting(WaitReason::Permission)), &g);
+        let waiting = task_view(&task(TaskState::Waiting(WaitReason::Permission)), &g, None);
         assert_eq!(waiting.state, "waiting");
         assert_eq!(waiting.wait_reason.as_deref(), Some("permission"));
         for state in [
@@ -1472,7 +1492,24 @@ mod tests {
             TaskState::Done,
             TaskState::CouldntFinish { reason: "x".into() },
         ] {
-            assert_eq!(task_view(&task(state), &g).wait_reason, None);
+            assert_eq!(task_view(&task(state), &g, None).wait_reason, None);
+        }
+        // A delete held by the backup-first order says why.
+        let held = task_view(&task(TaskState::Pending), &g, Some(Hold::BackupFailed));
+        assert_eq!(held.state, "pending");
+        assert_eq!(held.wait_reason.as_deref(), Some("backup_failed"));
+    }
+
+    #[test]
+    fn hold_keys_are_stable() {
+        let table = [
+            (Hold::WaitingForBackup, "waiting_for_backup"),
+            (Hold::BackupFailed, "backup_failed"),
+            (Hold::WaitingForCombine, "waiting_for_combine"),
+            (Hold::CombineFailed, "combine_failed"),
+        ];
+        for (hold, key) in table {
+            assert_eq!(hold_name(hold), key);
         }
     }
 

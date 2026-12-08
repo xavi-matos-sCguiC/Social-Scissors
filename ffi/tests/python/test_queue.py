@@ -60,7 +60,7 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(delete.needs_user)
         self.assertEqual(delete.state, "pending")
         self.assertIsNone(delete.detail)
-        self.assertIsNone(delete.wait_reason)
+        self.assertEqual(delete.wait_reason, "waiting_for_backup")
 
         # The delete is not offered until its backup is done.
         plan = session.start_processing()
@@ -77,6 +77,8 @@ class QueueTests(unittest.TestCase):
         self.assertNotIn(delete.id, session.start_processing().background)
         session.task_succeeded(backup.id)
         self.assertEqual(state_of(session, backup.id), "done")
+        released = next(t for t in session.tasks() if t.id == delete.id)
+        self.assertIsNone(released.wait_reason)
 
         plan = session.start_processing()
         self.assertEqual(set(plan.background), {save.id, delete.id})
@@ -106,6 +108,35 @@ class QueueTests(unittest.TestCase):
             ClaimView.WAITING_FOR_BACKUP,
         )
         self.assertEqual(state_of(session, delete.id), "pending")
+
+    def test_held_delete_says_why(self):
+        session = seeded(1)
+        cut_first(session)
+        backup = next(t for t in session.tasks() if t.kind.is_backup())
+        delete = next(t for t in session.tasks() if t.kind.is_delete_contact())
+        self.assertEqual(delete.state, "pending")
+        self.assertEqual(delete.wait_reason, "waiting_for_backup")
+        self.assertIsNone(backup.wait_reason)
+        session.start_processing()
+        # A contact reported gone is still backed up (whatever is left).
+        self.assertEqual(
+            session.claim(backup.id, PreconditionView.ALREADY_GONE), ClaimView.RUN
+        )
+        self.assertEqual(
+            session.claim(delete.id, PreconditionView.OK),
+            ClaimView.WAITING_FOR_BACKUP,
+        )
+        # Nothing was left to copy: the backup failed, the delete never runs.
+        session.task_failed(backup.id, TaskErrorInput.NOT_FOUND(), NOW)
+        self.assertEqual(state_of(session, backup.id), "couldnt_finish")
+        held = next(t for t in session.tasks() if t.id == delete.id)
+        self.assertEqual(held.state, "pending")
+        self.assertEqual(held.wait_reason, "backup_failed")
+        self.assertNotIn(delete.id, session.start_processing().background)
+        self.assertEqual(
+            session.claim(delete.id, PreconditionView.OK),
+            ClaimView.WAITING_FOR_BACKUP,
+        )
 
     def test_undo_while_running_queues_restore(self):
         session = seeded(1)
