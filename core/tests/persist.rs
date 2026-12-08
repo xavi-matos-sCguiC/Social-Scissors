@@ -594,3 +594,23 @@ fn a_torn_last_entry_is_reported_and_not_applied() {
     // The cut was never acknowledged: the card is open again.
     assert!(pool_refs(&r).contains(&card_ref(&greg)));
 }
+
+/// Without its snapshot the log's decisions can't be placed: node ids are
+/// handed out again from scratch, so replaying would land old decisions on
+/// new people. The restore refuses instead and leaves the log alone.
+#[test]
+fn a_missing_snapshot_with_a_non_empty_log_is_refused() {
+    let (s, _) = session_with_one_snapshotted_decision();
+    let store = store_of(&s);
+    match restore_reporting(None, store.clone()) {
+        Err(RestoreError::SnapshotMissing { log_entries: 1 }) => {}
+        other => panic!("expected SnapshotMissing, got {:?}", other.map(|(_, r)| r)),
+    }
+    // A log holding only a torn tail is empty once it is discarded.
+    let torn = MemoryLogStore {
+        entries: vec![b"{\"v\":1,\"d\":{".to_vec()],
+        fail_next: false,
+    };
+    let (_, report) = restore_reporting(None, torn).unwrap();
+    assert!(report.torn_tail);
+}

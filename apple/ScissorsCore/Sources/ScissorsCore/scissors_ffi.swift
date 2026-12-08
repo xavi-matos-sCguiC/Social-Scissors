@@ -3218,6 +3218,14 @@ enum FfiError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
      */
     case LogBehindSnapshot(applied: UInt64, found: UInt64
     )
+    /**
+     * There is no snapshot but the decision log holds entries: the
+     * snapshot was lost (deleted, or not restored with the log). Nothing
+     * was replayed and the log is untouched; the app must not open a fresh
+     * session over it (its decisions would land on the wrong people).
+     */
+    case SnapshotMissing(logEntries: UInt64
+    )
     case UnknownCard
     case UnknownTask
     case WrongTaskState
@@ -3271,18 +3279,21 @@ public struct FfiConverterTypeFfiError: FfiConverterRustBuffer {
             applied: try FfiConverterUInt64.read(from: &buf), 
             found: try FfiConverterUInt64.read(from: &buf)
             )
-        case 5: return .UnknownCard
-        case 6: return .UnknownTask
-        case 7: return .WrongTaskState
-        case 8: return .NothingToUndo
-        case 9: return .CannotUndo(
+        case 5: return .SnapshotMissing(
+            logEntries: try FfiConverterUInt64.read(from: &buf)
+            )
+        case 6: return .UnknownCard
+        case 7: return .UnknownTask
+        case 8: return .WrongTaskState
+        case 9: return .NothingToUndo
+        case 10: return .CannotUndo(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 10: return .InvalidDecision(
+        case 11: return .InvalidDecision(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 11: return .BadEntropy
-        case 12: return .Internal(
+        case 12: return .BadEntropy
+        case 13: return .Internal(
             message: try FfiConverterString.read(from: &buf)
             )
 
@@ -3318,38 +3329,43 @@ public struct FfiConverterTypeFfiError: FfiConverterRustBuffer {
             FfiConverterUInt64.write(found, into: &buf)
             
         
-        case .UnknownCard:
+        case let .SnapshotMissing(logEntries):
             writeInt(&buf, Int32(5))
+            FfiConverterUInt64.write(logEntries, into: &buf)
+            
         
-        
-        case .UnknownTask:
+        case .UnknownCard:
             writeInt(&buf, Int32(6))
         
         
-        case .WrongTaskState:
+        case .UnknownTask:
             writeInt(&buf, Int32(7))
         
         
-        case .NothingToUndo:
+        case .WrongTaskState:
             writeInt(&buf, Int32(8))
         
         
-        case let .CannotUndo(reason):
+        case .NothingToUndo:
             writeInt(&buf, Int32(9))
-            FfiConverterString.write(reason, into: &buf)
-            
         
-        case let .InvalidDecision(reason):
+        
+        case let .CannotUndo(reason):
             writeInt(&buf, Int32(10))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case .BadEntropy:
+        case let .InvalidDecision(reason):
             writeInt(&buf, Int32(11))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case .BadEntropy:
+            writeInt(&buf, Int32(12))
         
         
         case let .Internal(message):
-            writeInt(&buf, Int32(12))
+            writeInt(&buf, Int32(13))
             FfiConverterString.write(message, into: &buf)
             
         }

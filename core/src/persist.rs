@@ -56,6 +56,12 @@ pub enum RestoreError {
         "the saved session is ahead of the decision log ({applied} entries applied, {found} found)"
     )]
     LogBehindSnapshot { applied: usize, found: usize },
+    /// There is no snapshot but the log holds entries: the snapshot was
+    /// lost. Its decisions refer to people by node ids that only the
+    /// snapshot can place (a fresh graph hands the same ids to other
+    /// people), so nothing is replayed and the log is left as it is.
+    #[error("the saved session is missing but the decision log holds {log_entries} entries")]
+    SnapshotMissing { log_entries: usize },
 }
 
 /// What a restore did with the log entries written after the snapshot.
@@ -105,7 +111,9 @@ impl<S: LogStore> Session<S> {
     }
 
     /// Rebuilds a session on launch. `None` is a first launch: an empty graph,
-    /// seeded with `batch_seed`. A stored snapshot uses its own batch seed.
+    /// seeded with `batch_seed`; with a non-empty log it is refused with
+    /// [`RestoreError::SnapshotMissing`]. A stored snapshot uses its own
+    /// batch seed.
     ///
     /// Log entries written after the snapshot (index `>= applied_log_entries`)
     /// are replayed, each exactly once: the log is written before the
@@ -128,6 +136,11 @@ impl<S: LogStore> Session<S> {
         batch_seed: u64,
     ) -> Result<(Self, ReplayReport), RestoreError> {
         let Some(bytes) = bytes else {
+            if !log.is_empty() {
+                return Err(RestoreError::SnapshotMissing {
+                    log_entries: log.len(),
+                });
+            }
             let mut s = Session::new(
                 Graph::default(),
                 log,
@@ -136,9 +149,10 @@ impl<S: LogStore> Session<S> {
                 ids,
                 default_country,
             );
-            // With no snapshot every logged entry is past it.
-            let mut report = s.replay_from(0);
-            report.torn_tail = s.log.torn_tail();
+            let report = ReplayReport {
+                torn_tail: s.log.torn_tail(),
+                ..ReplayReport::default()
+            };
             s.queue.recover_after_restart();
             return Ok((s, report));
         };

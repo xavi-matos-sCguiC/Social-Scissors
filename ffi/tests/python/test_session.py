@@ -75,12 +75,22 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(report.skipped, 0)
 
     def test_open_writes_the_snapshot_once(self):
-        log = MemoryLog([b'{"v":99,"d":{}}'])
-        snapshots = MemorySnapshots()
+        log, snapshots = MemoryLog(), MemorySnapshots()
+        open_session(log, snapshots)
+        log.entries.append(b'{"v":99,"d":{}}')
         session = open_session(log, snapshots)
         self.assertEqual(session.replay_report().skipped, 1)
-        self.assertEqual(snapshots.writes, 1)
+        self.assertEqual(snapshots.writes, 2)  # once per open
         self.assertEqual(json.loads(snapshots.data)["applied_log_entries"], 1)
+
+    def test_missing_snapshot_with_a_logged_decision_is_refused(self):
+        log, snapshots = MemoryLog(), MemorySnapshots()
+        open_session(log, snapshots)
+        log.entries.append(b'{"v":99,"d":{}}')
+        with self.assertRaises(FfiError.SnapshotMissing) as caught:
+            open_session(log, MemorySnapshots())
+        self.assertEqual(caught.exception.log_entries, 1)
+        self.assertEqual(len(log.entries), 1)  # the log is left alone
 
     def test_torn_last_entry_is_discarded_and_reported(self):
         log, snapshots = MemoryLog(), MemorySnapshots()

@@ -31,6 +31,12 @@ pub enum FfiError {
     /// The snapshot reflects more log entries than the log holds.
     #[error("the saved session is ahead of the decision log ({applied} applied, {found} found)")]
     LogBehindSnapshot { applied: u64, found: u64 },
+    /// There is no snapshot but the decision log holds entries: the
+    /// snapshot was lost (deleted, or not restored with the log). Nothing
+    /// was replayed and the log is untouched; the app must not open a fresh
+    /// session over it (its decisions would land on the wrong people).
+    #[error("the saved session is missing but the decision log holds {log_entries} entries")]
+    SnapshotMissing { log_entries: u64 },
     #[error("the card refers to people no longer in the graph")]
     UnknownCard,
     #[error("no such task")]
@@ -74,6 +80,9 @@ impl From<RestoreError> for FfiError {
             RestoreError::LogBehindSnapshot { applied, found } => FfiError::LogBehindSnapshot {
                 applied: applied as u64,
                 found: found as u64,
+            },
+            RestoreError::SnapshotMissing { log_entries } => FfiError::SnapshotMissing {
+                log_entries: log_entries as u64,
             },
         }
     }
