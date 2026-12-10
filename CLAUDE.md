@@ -55,4 +55,5 @@ Plan 2b: the SwiftUI iOS app. Before the app writes real data, do the five block
 
 - Address the owner as Xaví, and list Xaví as the author on documents.
 - He has 10+ years of Swift/iOS experience and is learning Rust: be precise and skip the basics on the Swift side.
+- Xaví runs time-consuming tasks himself (test suites, clippy, `build-apple.sh`, `swift test`, long builds), and also the steps he's still learning (Rust code, testing). Give him each command with what to expect and what to paste back, and explain instead of doing it. This is the default now, and it always applies once the 5-hour usage limit is past 50%. Quick reads and searches are fine to run. Work on device when able (local, no cloud sessions or subagents).
 - When he gives a new rule, apply it to this project only unless he says otherwise, and end the reply with a paste-ready message he can copy into his other projects.
