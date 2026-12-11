@@ -23,8 +23,7 @@ Author: Xaví
 - Persisted keys are stable contracts: `CardRef`, verification keys (`v1` tag), record ids `contacts:<CNContact.identifier>`. Golden tests guard each.
 - Wording lives in the core (`labels.rs`, `wording.rs`, `guards.rs`); Swift shows the strings it is given.
 - All existing tests keep passing; `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` clean in every crate.
-- Commit trailer on every commit:
-  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` and `Claude-Session: https://claude.ai/code/session_01PY88YqodgMJ8o6X33tk6zr`
+- Commit messages follow `Documentation/Procedures/commit-messages-public.md`: no `Co-Authored-By` or other tool trailers; credit goes in `CONTRIBUTIONS.md`. (This replaces the commit trailer this plan first asked for.)
 
 ## Decisions this plan makes
 

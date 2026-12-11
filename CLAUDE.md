@@ -45,7 +45,9 @@ Use rustup's toolchain (`~/.cargo/bin` before Homebrew on PATH). See `apple/READ
 
 ## How work is planned
 
-Design → written plan in `Documentation/Plans/` → task-by-task implementation with a review per task → a final whole-branch review with one fix round → merge. Decisions made along the way are recorded as rulings with what they cost if wrong, and anything deferred goes into the plan's follow-ups doc.
+Design → written plan in `Documentation/Plans/` → task-by-task implementation → tests written for each change and run on Xaví's machine, and on Claude's where possible → merge. Nothing reaches main without those tests. Claude reviews code only when Xaví asks. Decisions made along the way are recorded as rulings with what they cost if wrong, and anything deferred goes into the plan's follow-ups doc.
+
+Commits and sprint notes follow `Documentation/Procedures/`. This repository is public, so it uses the public versions (`commit-messages-public.md`, `sprints-public.md`); if it is made private, swap in the private versions first.
 
 ## Next
 
