@@ -8,9 +8,9 @@ license notices and trademark notes below are kept for legal reasons only.
 Social-Scissors, its design documents and its code are
 Copyright © 2026 Xavier Matos (Xaví). All rights reserved.
 
-No open source license has been granted. The repository has no LICENSE file,
-so no one may copy, change or redistribute this work without written
-permission.
+No open source license has been granted. The `LICENSE` file states the
+copyright and grants no license, so no one may copy, change or redistribute
+this work without written permission.
 
 ## Authors
 
