@@ -3,7 +3,8 @@
 How sprints are named, planned and reported in this public repository.
 
 This is the public version of the procedure. If this repository is ever made
-private, replace this file with the private version, `sprints.md`.
+private, follow "Changing this repository's visibility" in
+`commit-messages-public.md`.
 
 ## Sprint names
 

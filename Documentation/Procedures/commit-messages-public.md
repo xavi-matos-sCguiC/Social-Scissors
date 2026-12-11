@@ -6,7 +6,7 @@ know which part of the system changed, which feature it was for, and what
 state the work is in.
 
 This is the public version of the procedure. If this repository is ever made
-private, replace this file with the private version, `commit-messages.md`.
+private, follow "Changing this repository's visibility" below.
 
 ## The title
 
@@ -142,7 +142,26 @@ Rules for the states:
 3. Check every status line has an emoji, and that test notes come from a
    real run.
 4. Check this repository is still public on GitHub. If it has been made
-   private, it should use the private procedures instead.
+   private, follow "Changing this repository's visibility" below.
+
+## Changing this repository's visibility
+
+This repository is public. If it is made private, work through this list in
+order.
+
+1. **Already published:** anything already public, including forks and
+   clones made while it was public, stays out there. Making the repository
+   private doesn't take it back.
+2. **Switch:** change the visibility on GitHub.
+3. **Swap the procedures:** replace `commit-messages-public.md` with
+   `commit-messages.md` and `sprints-public.md` with `sprints.md`. Keep this
+   repository's parts table. Update any other file that names them, such as
+   `CLAUDE.md` or the README.
+4. **Sprint notes:** published Early and Late notes can stay. From the next
+   sprint on, notes follow the private procedure and use sprint numbers.
+5. **Commit and check:** commit the swap as
+   `Docs / Procedures: Switch to the private procedures`, and confirm GitHub
+   shows the repository as private.
 
 ## Parts in this repository
 
